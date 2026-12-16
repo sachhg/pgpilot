@@ -3,11 +3,11 @@
 pgpilot is a transparent PostgreSQL proxy that routes reads to replicas without
 serving a stale read of a session's own write. It speaks the PostgreSQL wire
 protocol, authenticates each client, pools authenticated backend connections,
-classifies every query, and routes it — enforcing read-your-writes with a
-per-session LSN fence.
+and classifies and routes every query. A per-session LSN fence enforces
+read-your-writes.
 
-This document maps the components and traces a request through them. Each design
-decision has an [ADR](adr/); they are indexed in [`docs/adr/README.md`](adr/README.md).
+This doc maps the components and follows a request through them. Each design
+decision has an [ADR](adr/), indexed in [`docs/adr/README.md`](adr/README.md).
 
 ## Components
 
@@ -23,7 +23,7 @@ decision has an [ADR](adr/); they are indexed in [`docs/adr/README.md`](adr/READ
 | `internal/classify` | Read-vs-write classification from the pg_query parse tree, plus query fingerprints. |
 | `internal/detect` | Detection of features that break transaction pooling (temp tables, `LISTEN`, session GUCs, prepared statements). |
 | `internal/registry` | Background health poller: per-backend role, replication lag, and a circuit breaker. |
-| `internal/router` | The routing policy — round-robin, least-in-flight, or latency-scored — that picks among eligible replicas. |
+| `internal/router` | The routing policy that picks among eligible replicas: round-robin, least-in-flight, or latency-scored. |
 | `internal/metrics` | Prometheus instrumentation and the scrape-time state collector. |
 | `internal/faultproxy` | Test-only TCP fault injector (blackhole, sever, latency). |
 | `internal/bench` | Benchmark harness: workload runner, statistics, and SVG charts. |
@@ -55,16 +55,16 @@ sequenceDiagram
     Note over P: backend returned to the pool, not closed
 ```
 
-pgpilot authenticates the client itself and holds no backend connection until the
-first query, so idle clients cost no backend. Rationale:
+pgpilot authenticates the client itself and doesn't hold a backend connection
+until the first query, so an idle client doesn't tie up a backend. Rationale:
 [ADR 0002](adr/0002-transparent-proxy-ssl-refusal.md),
 [ADR 0004](adr/0004-auth-termination-and-pooling.md).
 
 ## Per-query routing
 
-When replicas are configured, each simple query outside a transaction is routed;
-an explicit transaction, the extended protocol, or a session-state statement pins
-the session to one backend.
+When replicas are configured, each simple query outside a transaction gets
+routed on its own. An explicit transaction, the extended protocol, or a
+session-state statement pins the session to one backend.
 
 ```mermaid
 flowchart TD
@@ -84,43 +84,46 @@ flowchart TD
     ADV --> REL
 ```
 
-- **Classification** is from the parse tree, never string matching: data-modifying
-  CTEs, row locks, volatile functions, and `EXPLAIN ANALYZE` all resolve to write.
-  [ADR 0006](adr/0006-query-classification.md).
-- **Fencing** decides when a replica may serve a read. After a write commits, the
-  session's fence advances to the primary's WAL position; a later read only goes
-  to a replica that has replayed at or past it. `strict` fences exactly, `bounded`
-  allows N ms of lag, `relaxed` is lag-only. [ADR 0008](adr/0008-lsn-fencing.md).
-- **The routing policy** chooses among eligible replicas by rotation, in-flight
+- **Classification** works from the parse tree, never string matching.
+  Data-modifying CTEs, row locks, volatile functions, and `EXPLAIN ANALYZE` all
+  come out as writes. [ADR 0006](adr/0006-query-classification.md).
+- **Fencing** decides when a replica can serve a read. After a write commits,
+  the session's fence moves to the primary's WAL position, and a later read only
+  goes to a replica that has replayed at or past it. `strict` fences exactly,
+  `bounded` allows N ms of lag, and `relaxed` is lag-only.
+  [ADR 0008](adr/0008-lsn-fencing.md).
+- **The routing policy** picks among eligible replicas by rotation, in-flight
   load, or a latency score keyed by query fingerprint.
   [ADR 0009](adr/0009-routing-policy-engine.md).
-- **Failover**: a read whose backend is unreachable retries on another eligible
-  replica and then the primary, before any byte reaches the client; writes and
-  mid-response faults are not retried. [ADR 0012](adr/0012-fault-tolerance.md).
+- **Failover**: if a read's backend is unreachable, it retries on another
+  eligible replica and then the primary, before any byte reaches the client.
+  Writes and mid-response faults aren't retried.
+  [ADR 0012](adr/0012-fault-tolerance.md).
 
 ## Pooling and health
 
-Backends are pooled per `(user, database, address)`, each connection
-SCRAM-authenticated. `pool.mode` is `session` (a client holds a backend for its
-whole session) or `transaction` (a backend returns between transactions, with
-pg_query-based pinning of sessions that use a pooling-breaking feature).
+Backends are pooled per `(user, database, address)`, and every connection is
+SCRAM-authenticated. `pool.mode` is either `session` (a client holds a backend
+for its whole session) or `transaction` (a backend goes back to the pool
+between transactions). In transaction mode, pg_query detection pins any session
+that uses a feature transaction pooling would break.
 [ADR 0005](adr/0005-transaction-pooling-and-feature-detection.md).
 
-A background registry polls each backend for its role and replication lag and
-trips a per-backend circuit breaker on failure; `SIGHUP` reloads the replica set
-live. [ADR 0007](adr/0007-replica-registry-and-health.md).
+A background registry polls each backend for its role and replication lag,
+and trips a per-backend circuit breaker when one fails. `SIGHUP` reloads the
+replica set live. [ADR 0007](adr/0007-replica-registry-and-health.md).
 
 ## Observability
 
 When `observability.metrics_addr` is set, pgpilot serves Prometheus metrics
 (sessions, routing decisions, fence fallbacks, read failovers, per-target query
-latency, per-backend lag and pool saturation) and, optionally, `pprof`. Every
-routing decision is logged at debug with a session id.
+latency, per-backend lag and pool saturation), plus `pprof` if you turn it on.
+Every routing decision is logged at debug with a session id.
 [ADR 0010](adr/0010-observability.md).
 
 ## Deployment
 
-A multi-stage [`Dockerfile`](../Dockerfile) builds pgpilot (cgo, for pg_query) and
-[`k8s/`](../k8s/) holds Kubernetes manifests: a `Secret` for user passwords, a
-`ConfigMap` for the config, a `Deployment`, and a `Service`. See the
-[deployment guide](../k8s/README.md).
+A multi-stage [`Dockerfile`](../Dockerfile) builds pgpilot (with cgo, for
+pg_query). [`k8s/`](../k8s/) has the Kubernetes manifests: a `Secret` holding
+the whole config (it carries user passwords, so it isn't a ConfigMap), a
+`Deployment`, and a `Service`. See the [deployment guide](../k8s/README.md).
