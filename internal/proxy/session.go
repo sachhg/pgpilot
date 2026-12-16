@@ -19,7 +19,6 @@ import (
 	"github.com/sachhg/pgpilot/internal/backend"
 	"github.com/sachhg/pgpilot/internal/classify"
 	"github.com/sachhg/pgpilot/internal/config"
-	"github.com/sachhg/pgpilot/internal/detect"
 	"github.com/sachhg/pgpilot/internal/metrics"
 	"github.com/sachhg/pgpilot/internal/protocol"
 	"github.com/sachhg/pgpilot/internal/registry"
@@ -121,93 +120,6 @@ func (s *session) serve(ctx context.Context) error {
 	defer func() { s.finishBackend(user, database, be, clean) }()
 	clean = s.relayPooled(ctx, be, false)
 	return nil
-}
-
-// serveTransaction relays in transaction-pooling mode: a backend is acquired for
-// a transaction and returned to the pool once the transaction ends, so idle
-// clients do not hold backends. A session that uses a feature transaction
-// pooling cannot share safely — a prepared statement, temp table, LISTEN, or
-// session GUC, or the extended query protocol — is pinned to its backend for the
-// rest of its life.
-func (s *session) serveTransaction(ctx context.Context, user, database string, initial *backend.Conn) error {
-	held := initial
-	pinned := false
-	clean := false
-
-	watchDone := make(chan struct{})
-	var watcher sync.WaitGroup
-	watcher.Add(1)
-	go func() {
-		defer watcher.Done()
-		select {
-		case <-ctx.Done():
-			_ = s.client.Close()
-		case <-watchDone:
-		}
-	}()
-	defer func() {
-		close(watchDone)
-		watcher.Wait()
-		if held != nil {
-			s.finishBackend(user, database, held, clean)
-		}
-	}()
-
-	for {
-		msgType, full, err := readMessage(s.in)
-		if err != nil {
-			return nil // client closed, shutdown, or read error ends the session
-		}
-		if msgType == protocol.MsgTerminate {
-			clean = true
-			return nil
-		}
-
-		if held == nil {
-			held, err = s.manager.Acquire(ctx, user, database)
-			if err != nil {
-				return s.reject("53300", "could not acquire a backend connection")
-			}
-		}
-
-		if msgType != protocol.MsgQuery {
-			// The extended query protocol spans several messages before a
-			// response; rather than track that state machine, pin the session by
-			// handing off to the continuous relay for the rest of its life.
-			if _, err := held.NetConn().Write(full); err != nil {
-				s.manager.Discard(user, database, held)
-				held = nil
-				return nil
-			}
-			ok := s.relayPooled(ctx, held, false)
-			s.finishBackend(user, database, held, ok)
-			held = nil
-			return nil
-		}
-
-		if !pinned {
-			if feat, breaks := detect.BreaksTxPooling(queryString(full)); breaks {
-				pinned = true
-				s.log.Debug("pinning session to its backend", "feature", string(feat))
-			}
-		}
-
-		if _, err := held.NetConn().Write(full); err != nil {
-			s.manager.Discard(user, database, held)
-			held = nil
-			return nil
-		}
-		status, err := relayResponse(s.client, held.NetConn())
-		if err != nil {
-			s.manager.Discard(user, database, held)
-			held = nil
-			return nil
-		}
-		if status == protocol.StatusIdle && !pinned {
-			s.releaseBetweenTransactions(user, database, held)
-			held = nil
-		}
-	}
 }
 
 // authenticateClient runs the server side of the SCRAM-SHA-256 exchange against
@@ -648,18 +560,6 @@ func readMessage(r io.Reader) (msgType byte, full []byte, err error) {
 		return 0, nil, err
 	}
 	return header[0], full, nil
-}
-
-// relayResponse forwards backend messages from src to dst up to and including the
-// next ReadyForQuery, whose transaction-status byte it returns. Large message
-// bodies are streamed rather than buffered.
-func relayResponse(dst io.Writer, src io.Reader) (protocol.TxStatus, error) {
-	for {
-		status, copyIn, err := relayResponses(dst, src, 1, false)
-		if err != nil || !copyIn {
-			return status, err
-		}
-	}
 }
 
 // relayResponses forwards backend messages from src to dst until it has passed

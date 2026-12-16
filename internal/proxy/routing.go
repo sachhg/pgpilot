@@ -16,6 +16,12 @@ import (
 type routeState struct {
 	user, database string
 
+	// txPooling is set in transaction-pooling mode without replicas: every
+	// request goes to the primary, nothing is fenced or counted as a routing
+	// decision, and a backend is cleared with DISCARD ALL before it goes back
+	// to the pool between transactions.
+	txPooling bool
+
 	// held is the backend the session is on right now, nil between
 	// transactions. heldAddr is its address.
 	held     *backend.Conn
@@ -132,8 +138,25 @@ type work struct {
 // session state behind (a session GUC, a temp table, a prepared statement,
 // LISTEN).
 func (s *session) serveRouting(ctx context.Context, user, database string) error {
-	st := &routeState{user: user, database: database}
+	return s.serveRoutes(ctx, &routeState{user: user, database: database})
+}
 
+// serveTransaction relays in transaction-pooling mode, with no replicas to
+// route to. It runs the same loop as routing with everything sent to the
+// primary: a backend is acquired for a transaction (a simple query or an
+// extended-protocol batch outside one) and goes back to the pool, cleared with
+// DISCARD ALL, once the transaction ends. A session that uses something
+// transaction pooling can't share safely is pinned to its backend for the rest
+// of its life: a prepared statement, temp table, LISTEN or session GUC, or an
+// extended-protocol batch that names a statement or portal.
+func (s *session) serveTransaction(ctx context.Context, user, database string, initial *backend.Conn) error {
+	st := &routeState{user: user, database: database, txPooling: true, held: initial, heldAddr: s.cfg.Primary}
+	return s.serveRoutes(ctx, st)
+}
+
+// serveRoutes is the per-request loop behind serveRouting and serveTransaction.
+func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
+	terminated := false
 	watchDone := make(chan struct{})
 	var watcher sync.WaitGroup
 	watcher.Add(1)
@@ -148,7 +171,13 @@ func (s *session) serveRouting(ctx context.Context, user, database string) error
 	defer func() {
 		close(watchDone)
 		watcher.Wait()
-		if st.held != nil {
+		switch {
+		case st.held == nil:
+		case terminated && st.txPooling:
+			// A clean exit mid-transaction: roll back, reset and reuse it.
+			s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, true)
+			st.drop()
+		default:
 			st.discard(s)
 		}
 	}()
@@ -159,9 +188,9 @@ func (s *session) serveRouting(ctx context.Context, user, database string) error
 			return nil
 		}
 		if msgType == protocol.MsgTerminate {
+			terminated = true
 			return nil
 		}
-
 		if msgType == protocol.MsgQuery {
 			// The server drops the unnamed statement on every simple query.
 			st.unnamed = nil
@@ -279,7 +308,9 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 		}
 		st.held, st.heldAddr = conn, s.cfg.Primary
 	}
-	s.metrics.RoutingDecision(targetLabel(st.heldAddr, s.cfg.Primary), metrics.ReasonExtended)
+	if !st.txPooling {
+		s.metrics.RoutingDecision(targetLabel(st.heldAddr, s.cfg.Primary), metrics.ReasonExtended)
+	}
 	s.log.Debug("pinning session to its backend", "reason", b.unroutable, "backend", st.heldAddr)
 	payload, swallow := st.replay(b)
 	if _, err := st.held.NetConn().Write(payload); err != nil {
@@ -315,7 +346,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	sent := false
 	if st.held == nil {
 		newlyHeld = true
-		if w.class == classify.Read {
+		if w.class == classify.Read && !st.txPooling {
 			fp := ""
 			if s.policy.NeedsFingerprint() {
 				fp = classify.Fingerprint(w.sql)
@@ -337,7 +368,9 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	if w.writes && st.heldAddr == primary {
 		st.wroteThisTx = true
 	}
-	s.recordDecision(newlyHeld, w.class, st.heldAddr, primary, routedAddr != "")
+	if !st.txPooling {
+		s.recordDecision(newlyHeld, w.class, st.heldAddr, primary, routedAddr != "")
+	}
 
 	start := time.Now()
 	if !sent {
@@ -352,7 +385,9 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 		// The read has run to ReadyForQuery; release it whatever the outcome.
 		s.policy.Release(routedAddr, routedFP, elapsed)
 	}
-	s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), elapsed.Seconds())
+	if !st.txPooling {
+		s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), elapsed.Seconds())
+	}
 	if err != nil {
 		st.discard(s)
 		return true, nil
@@ -381,6 +416,11 @@ func (s *session) settle(ctx context.Context, st *routeState, status protocol.Tx
 	}
 	if status != protocol.StatusIdle {
 		return false // still in a transaction: keep the backend pinned
+	}
+	if st.txPooling {
+		s.releaseBetweenTransactions(st.user, st.database, st.held)
+		st.drop()
+		return false
 	}
 	if st.heldAddr == s.cfg.Primary && st.wroteThisTx {
 		if lsn, err := s.primaryLSN(ctx, st.held); err == nil && lsn > st.fence {

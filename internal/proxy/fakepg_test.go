@@ -285,6 +285,8 @@ func (fc *fakeConn) run(sql string, extended bool) {
 		fc.tx = 'I'
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte(upper)})
 	case upper == "DISCARD ALL":
+		fc.stmts = map[string]string{}
+		fc.portals = map[string]string{}
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DISCARD ALL")})
 	case upper == "SELECT PG_CURRENT_WAL_LSN()":
 		be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("lsn"), DataTypeOID: 25}}})
@@ -568,4 +570,29 @@ func routingCount(t *testing.T, m *metrics.Metrics, target, reason string) bool 
 	t.Helper()
 	return strings.Contains(scrapeMetrics(t, m),
 		fmt.Sprintf(`pgpilot_routing_decisions_total{reason=%q,target=%q}`, reason, target))
+}
+
+// startFakeTxProxy runs a transaction-pooling proxy (no replicas) over one fake
+// primary, with a pool of maxSize connections.
+func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
+	t.Helper()
+	primary := startFakePG(t, "primary", false)
+	cfg := &config.Config{
+		Primary: primary.addr(),
+		Users:   []config.User{{Name: fakeUser, Password: fakePassword}},
+		Pool:    config.Pool{Mode: config.ModeTransaction},
+	}
+	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword},
+		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
+	t.Cleanup(mgr.Close)
+	srv := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})
+	addr, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = srv.Serve(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return &fakeCluster{primary: primary, addr: addr.String()}, primary
 }

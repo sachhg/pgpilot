@@ -31,7 +31,9 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		}
 		st.held, st.heldAddr = conn, primary
 	}
-	s.recordFlushDecision(newlyHeld, w.class, st.heldAddr)
+	if !st.txPooling {
+		s.recordFlushDecision(newlyHeld, w.class, st.heldAddr)
+	}
 
 	conn := st.held.NetConn()
 	start := time.Now()
@@ -94,7 +96,9 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		st.drop()
 		return true, nil
 	case r := <-replied:
-		s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), time.Since(start).Seconds())
+		if !st.txPooling {
+			s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), time.Since(start).Seconds())
+		}
 		if r.err != nil {
 			st.discard(s)
 			return true, nil
