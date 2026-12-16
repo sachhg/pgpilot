@@ -1,0 +1,246 @@
+name: release
+
+# A v* tag builds the release archives and the container image, then publishes
+# them: a draft GitHub release plus ghcr.io/sachhg/pgpilot:<version> and :latest.
+# Pull requests that touch the build run the same jobs but publish nothing.
+#
+# pg_query needs cgo, so every target builds natively on its own runner rather
+# than cross-compiling (and the image skips QEMU for the same reason).
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Dockerfile
+      - .dockerignore
+      - go.mod
+      - go.sum
+      - cmd/**
+      - Makefile
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: "1.27"
+  IMAGE: ghcr.io/sachhg/pgpilot
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  meta:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      commit: ${{ steps.v.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ "$PUBLISH" == "true" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(git describe --tags --always "$SHA")"
+            version="${version#v}"
+          fi
+          commit="${SHA:0:7}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version $version, commit $commit"
+
+  binaries:
+    name: binary ${{ matrix.os }}/${{ matrix.arch }}
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, arch: amd64, runner: ubuntu-latest }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { os: darwin, arch: arm64, runner: macos-latest }
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      COMMIT: ${{ needs.meta.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Build
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          [[ "$(go env GOOS)/$(go env GOARCH)" == "${{ matrix.os }}/${{ matrix.arch }}" ]] || {
+            echo "runner is $(go env GOOS)/$(go env GOARCH), expected ${{ matrix.os }}/${{ matrix.arch }}"; exit 1; }
+          ldflags="-s -w -X main.version=$VERSION -X main.commit=$COMMIT"
+          tags=""
+          if [[ "${{ matrix.os }}" == "linux" ]]; then
+            # Link statically so the binary doesn't depend on the runner's glibc.
+            # netgo/osusergo keep the stdlib off glibc's NSS, which can't be
+            # linked statically.
+            ldflags="$ldflags -linkmode=external -extldflags=-static"
+            tags="netgo,osusergo"
+          fi
+          go build -trimpath -tags "$tags" -ldflags "$ldflags" -o dist/pgpilot ./cmd/pgpilot
+      - name: Check binary
+        run: |
+          file dist/pgpilot
+          ./dist/pgpilot -version
+      - name: Package
+        id: pkg
+        run: |
+          name="pgpilot_${VERSION}_${{ matrix.os }}_${{ matrix.arch }}.tar.gz"
+          cp LICENSE README.md pgpilot.example.json dist/
+          # COPYFILE_DISABLE keeps macOS tar from adding ._ resource files.
+          COPYFILE_DISABLE=1 tar -czf "$name" -C dist pgpilot LICENSE README.md pgpilot.example.json
+          tar -tzvf "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ steps.pkg.outputs.name }}
+          if-no-files-found: error
+
+  release:
+    name: checksums and draft release
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum pgpilot_*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+      - name: Create draft release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # Re-run on an existing (draft) release: refresh the assets.
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --draft --verify-tag --title "$tag" --generate-notes
+          fi
+
+  image:
+    name: image linux/${{ matrix.arch }}
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            GO_VERSION=${{ env.GO_VERSION }}
+            VERSION=${{ needs.meta.outputs.version }}
+            COMMIT=${{ needs.meta.outputs.commit }}
+          # Tags push only the per-arch image, by digest; the manifest job
+          # below gives it names. PRs load it locally to smoke-test instead.
+          outputs: ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=docker,name=pgpilot:ci' }}
+          provenance: false
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+      - name: Smoke-test image
+        if: env.PUBLISH != 'true'
+        run: |
+          docker run --rm pgpilot:ci -version
+          user="$(docker image inspect pgpilot:ci --format '{{.Config.User}}')"
+          echo "runs as user: $user"
+          [[ -n "$user" && "$user" != "0" && "$user" != "root" ]]
+          docker image ls pgpilot:ci
+      - name: Export digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH == 'true'
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
+  manifest:
+    name: multi-arch manifest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [meta, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and push manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          tags=(-t "$IMAGE:$VERSION")
+          # Pre-releases (0.2.0-rc1) don't move :latest.
+          [[ "$VERSION" == *-* ]] || tags+=(-t "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/sachhg/pgpilot" \
+            --annotation "index:org.opencontainers.image.description=A transparent PostgreSQL router with read-your-writes LSN fencing" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            --annotation "index:org.opencontainers.image.version=$VERSION" \
+            $(printf "$IMAGE@sha256:%s " *)
+      - name: Inspect
+        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
