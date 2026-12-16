@@ -1,8 +1,8 @@
 # Architecture Decision Records
 
-Each ADR captures one decision with real alternatives: the context, what was
-chosen, and what was rejected and why. They are the record of *why* pgpilot is
-the way it is — the code shows the what.
+Each ADR covers one decision that had real alternatives: the context, what we
+picked, and what we rejected and why. The code shows what pgpilot does. These
+explain *why* it ended up that way.
 
 | # | Decision | Phase |
 | --: | --- | --: |
@@ -21,7 +21,8 @@ the way it is — the code shows the what.
 
 ## Format
 
-Each record has **Context** (the forces at play), **Decision** (what was chosen,
-in the present tense), and **Consequences** (the results, including the rejected
-alternatives). New decisions get the next number and are never rewritten — a
-superseded decision is marked as such and a new ADR replaces it.
+Each record has **Context** (what forced the decision), **Decision** (what we
+chose, written in the present tense) and **Consequences** (what follows from it,
+including the alternatives we turned down). New decisions take the next number.
+Old ones never get rewritten. If a decision is superseded, mark it that way and
+write a new ADR to replace it.
