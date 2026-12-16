@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI runs `make smoke` and `make itest` against the docker-compose cluster on
   every push and pull request, so the integration suite no longer only runs on
   a laptop.
+- Release pipeline (Phase 19): pushing a `v*` tag builds cgo binaries natively
+  for linux/amd64, linux/arm64, and darwin/arm64, packages them as
+  `pgpilot_<version>_<os>_<arch>.tar.gz` with a `SHA256SUMS` file, and attaches
+  them to a draft GitHub release. The same workflow builds the container image
+  natively on amd64 and arm64 and pushes a multi-arch
+  `ghcr.io/sachhg/pgpilot:<version>` (and `:latest`). Pull requests that touch
+  the build run every job but publish nothing.
+- `pgpilot -version` now prints the commit and Go version along with the
+  version. `make build` stamps them in from `git describe`; a plain
+  `go build` reports `dev`.
+
+### Changed
+
+- The Dockerfile takes `VERSION`, `COMMIT`, and `GO_VERSION` build args, builds
+  with Go 1.27 (was 1.22), and sets OCI labels so the GHCR package links back
+  to the repo.
+- `k8s/deployment.yaml` pulls `ghcr.io/sachhg/pgpilot:0.2.0` instead of a
+  locally built `pgpilot:0.1.0`.
 
 ### Fixed
 

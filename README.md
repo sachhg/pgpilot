@@ -91,6 +91,28 @@ comparing it to a direct connection and to pgbouncer.
   metrics. Pinned to v1.20.5, the newest release that keeps the module's
   `go 1.22` floor.
 
+## Install
+
+Grab an archive for your platform (linux amd64/arm64, macOS arm64) from the
+[releases page](https://github.com/sachhg/pgpilot/releases), check it against
+`SHA256SUMS`, and unpack it:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+tar -xzf pgpilot_0.2.0_linux_amd64.tar.gz
+./pgpilot -version
+```
+
+Or run the container image (amd64 and arm64), mounting your config:
+
+```sh
+docker run --rm -p 6432:6432 -v "$PWD/pgpilot.json:/etc/pgpilot/pgpilot.json:ro" \
+  ghcr.io/sachhg/pgpilot
+```
+
+The config's `listen` address needs to be `0.0.0.0:6432` inside a container.
+To build from source instead, see below (needs Go and a C compiler).
+
 ## Quick start
 
 ```sh

@@ -15,6 +15,8 @@ import (
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -26,8 +28,13 @@ import (
 	"github.com/sachhg/pgpilot/internal/router"
 )
 
-// version is the build version, overridden via -ldflags "-X main.version=...".
-var version = "0.0.0-dev"
+// Build metadata, set at link time with
+// -ldflags "-X main.version=... -X main.commit=...". A plain `go build` leaves
+// version as "dev" and falls back to the VCS revision Go embeds, if any.
+var (
+	version = "dev"
+	commit  = ""
+)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -48,7 +55,7 @@ func run(args []string) error {
 		return err
 	}
 	if *showVersion {
-		fmt.Printf("pgpilot %s\n", version)
+		fmt.Println(versionString())
 		return nil
 	}
 
@@ -127,6 +134,36 @@ func run(args []string) error {
 	reg.Wait()
 	logger.Info("pgpilot stopped")
 	return nil
+}
+
+// versionString reports the version, commit, and Go toolchain the binary was
+// built with, e.g. "pgpilot 0.2.0 (commit 1a2b3c4, go1.23.4 linux/amd64)".
+func versionString() string {
+	v := version
+	if v == "" {
+		v = "dev"
+	}
+	return fmt.Sprintf("pgpilot %s (commit %s, %s %s/%s)",
+		v, buildCommit(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+}
+
+// buildCommit returns the commit set via ldflags, or else the revision the Go
+// toolchain stamped into the binary, or "unknown".
+func buildCommit() string {
+	if commit != "" {
+		return commit
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" && s.Value != "" {
+				if len(s.Value) > 12 {
+					return s.Value[:12]
+				}
+				return s.Value
+			}
+		}
+	}
+	return "unknown"
 }
 
 // stateSource adapts the registry and connection manager to the metrics state
