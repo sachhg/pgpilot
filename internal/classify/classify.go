@@ -14,7 +14,8 @@ import (
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	"google.golang.org/protobuf/reflect/protoreflect"
+
+	"github.com/sachhg/pgpilot/internal/pgtree"
 )
 
 // Class is a routing class.
@@ -63,7 +64,14 @@ func Classify(sql string) Class {
 	if err != nil {
 		return Write // unparseable: cannot prove it is a read
 	}
-	for _, raw := range result.Stmts {
+	return Statements(result.Stmts)
+}
+
+// Statements classifies statements that are already parsed, for a caller that
+// needs the parse tree for something else too. It is a Write if any statement
+// is a Write.
+func Statements(stmts []*pg.RawStmt) Class {
+	for _, raw := range stmts {
 		if classifyStmt(raw.Stmt) == Write {
 			return Write
 		}
@@ -127,7 +135,7 @@ func explainExecutes(ex *pg.ExplainStmt) bool {
 // volatile function.
 func writesInSubtree(root *pg.Node) bool {
 	found := false
-	walk(root, func(n *pg.Node) {
+	pgtree.Walk(root, func(n *pg.Node) {
 		if found {
 			return
 		}
@@ -148,51 +156,6 @@ func writesInSubtree(root *pg.Node) bool {
 }
 
 func isVolatile(fc *pg.FuncCall) bool {
-	parts := fc.GetFuncname()
-	if len(parts) == 0 {
-		return false
-	}
-	last := parts[len(parts)-1].GetString_()
-	if last == nil {
-		return false
-	}
-	_, ok := volatileFuncs[strings.ToLower(last.GetSval())]
+	_, ok := volatileFuncs[pgtree.FuncName(fc)]
 	return ok
-}
-
-// walk visits every pg.Node in root's parse tree, depth-first.
-func walk(n *pg.Node, visit func(*pg.Node)) {
-	if n == nil {
-		return
-	}
-	visit(n)
-	walkChildren(n.ProtoReflect(), visit)
-}
-
-func walkChildren(m protoreflect.Message, visit func(*pg.Node)) {
-	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		if fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind {
-			return true
-		}
-		if fd.IsMap() {
-			return true // the AST has no map fields
-		}
-		if fd.IsList() {
-			list := v.List()
-			for i := 0; i < list.Len(); i++ {
-				visitMessage(list.Get(i).Message(), visit)
-			}
-			return true
-		}
-		visitMessage(v.Message(), visit)
-		return true
-	})
-}
-
-func visitMessage(m protoreflect.Message, visit func(*pg.Node)) {
-	if node, ok := m.Interface().(*pg.Node); ok {
-		walk(node, visit)
-		return
-	}
-	walkChildren(m, visit)
 }
