@@ -35,6 +35,11 @@ services:
       - ./docker/primary/initdb:/docker-entrypoint-initdb.d:ro
     ports:
       - "55432:5432"
+    # The integration tests run psql inside this container and point it at a
+    # proxy listening on the host. Docker Desktop defines host.docker.internal
+    # on its own; plain Docker on Linux (CI) only does with this mapping.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pgpilot -d pgpilot"]
       interval: 5s
@@ -67,8 +72,11 @@ services:
       - ./docker/replica/entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
     ports:
       - "55433:5432"
+    # Healthy means streaming from the primary, not just accepting
+    # connections, so `make up` (compose up --wait) returns a cluster that is
+    # actually replicating.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pgpilot -d pgpilot"]
+      test: ["CMD-SHELL", "pg_isready -U pgpilot -d pgpilot && psql -U pgpilot -d pgpilot -tAXc 'SELECT status FROM pg_stat_wal_receiver' | grep -qx streaming"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -99,8 +107,11 @@ services:
       - ./docker/replica/entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
     ports:
       - "55434:5432"
+    # Healthy means streaming from the primary, not just accepting
+    # connections, so `make up` (compose up --wait) returns a cluster that is
+    # actually replicating.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pgpilot -d pgpilot"]
+      test: ["CMD-SHELL", "pg_isready -U pgpilot -d pgpilot && psql -U pgpilot -d pgpilot -tAXc 'SELECT status FROM pg_stat_wal_receiver' | grep -qx streaming"]
       interval: 5s
       timeout: 5s
       retries: 30
