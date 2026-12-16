@@ -118,7 +118,7 @@ func (s *session) serve(ctx context.Context) error {
 	// Session mode: hold the backend for the whole session.
 	clean := false
 	defer func() { s.finishBackend(user, database, be, clean) }()
-	clean = s.relayPooled(ctx, be, false)
+	clean = s.relayPooled(ctx, be, nil, false)
 	return nil
 }
 
@@ -201,9 +201,12 @@ func (s *session) completeStartup(be *pgproto3.Backend, conn *backend.Conn) erro
 // relayPooled relays messages between the client and the backend until the
 // client disconnects, and reports whether the backend is clean enough to reuse.
 // The client's Terminate is intercepted, not forwarded, so the backend survives
-// for the next client. With swallowParse the first reply is dropped if it's a
-// ParseComplete, because it answers a Parse pgpilot replayed.
-func (s *session) relayPooled(ctx context.Context, be *backend.Conn, swallowParse bool) (clean bool) {
+// for the next client. pending is sent to the backend first, once replies are
+// already being relayed, so a big one can't deadlock against a backend that
+// has stopped reading until its replies are read. With swallowParse the first
+// reply is dropped if it's a ParseComplete, because it answers a Parse pgpilot
+// replayed.
+func (s *session) relayPooled(ctx context.Context, be *backend.Conn, pending []byte, swallowParse bool) (clean bool) {
 	backendConn := be.NetConn()
 
 	// beDone only signals that the backend relay has returned. Its error is not
@@ -221,16 +224,17 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn, swallowPars
 		_ = protocol.Relay(s.client, backendConn, s.trackBackend)
 		_ = s.client.Close() // unblock the frontend relay if the backend ends first
 	}()
-	return s.relayClient(ctx, backendConn, beDone)
+	return s.relayClient(ctx, backendConn, beDone, pending)
 }
 
-// relayClient forwards the client to the backend until the client terminates,
-// while another goroutine relays the backend to the client and closes beDone
-// when it returns. It reports whether the backend is clean enough to reuse.
-func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}) (clean bool) {
-	// On server shutdown, close the client and interrupt the backend read so
-	// both relay directions unwind; on normal completion the watcher does
-	// nothing.
+// relayClient sends pending to the backend and then forwards the client to it
+// until the client terminates, while another goroutine relays the backend to
+// the client and closes beDone when it returns. It reports whether the backend
+// is clean enough to reuse.
+func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}, pending []byte) (clean bool) {
+	// On server shutdown, close the client and interrupt the backend so both
+	// relay directions unwind, including a write stuck on a backend that
+	// isn't reading; on normal completion the watcher does nothing.
 	watchDone := make(chan struct{})
 	var watcher sync.WaitGroup
 	watcher.Add(1)
@@ -239,7 +243,7 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 		select {
 		case <-ctx.Done():
 			_ = s.client.Close()
-			_ = backendConn.SetReadDeadline(time.Now())
+			_ = backendConn.SetDeadline(time.Now())
 		case <-watchDone:
 		}
 	}()
@@ -248,7 +252,13 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 		watcher.Wait()
 	}()
 
-	terminated, feErr := relayFrontend(backendConn, s.in)
+	terminated, feErr := false, error(nil)
+	if len(pending) > 0 {
+		_, feErr = backendConn.Write(pending)
+	}
+	if feErr == nil {
+		terminated, feErr = relayFrontend(backendConn, s.in)
+	}
 
 	select {
 	case <-beDone:
@@ -258,7 +268,7 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 	default:
 		_ = backendConn.SetReadDeadline(time.Now()) // interrupt the idle backend read
 		<-beDone
-		_ = backendConn.SetReadDeadline(time.Time{})
+		_ = backendConn.SetDeadline(time.Time{})
 	}
 
 	return terminated && feErr == nil && ctx.Err() == nil
@@ -386,23 +396,36 @@ func (s *session) selectReadTarget(snapshot []registry.Status, fence uint64, fin
 	return s.policy.Choose(candidates, fingerprint), true
 }
 
-// dispatchRead acquires a backend for a fresh read and writes the query to it,
-// failing over across eligible replicas and then the primary when a backend
-// cannot be acquired or the write fails before any response has reached the
-// client. Because nothing has been streamed to the client yet, such a retry is
-// invisible to it. On success it returns the held connection, the address it
-// landed on, and the policy selection (routedAddr/routedFP) the caller must
-// Release after relaying; the query has already been written. ok is false only
-// when every candidate — every eligible replica and the primary — failed, in
-// which case the caller rejects. A failure once the relay has begun is not
-// retried here (the client already holds bytes) and drops the session as before.
+// headBytes is how much of a request goes out before pgpilot starts reading
+// replies. It fits in any socket buffer, so the write can't block on a backend
+// that is busy sending, and a backend that has gone away still shows up as a
+// failed write while the read can fail over. The rest of the request is
+// written while replies are relayed (see exchange).
+const headBytes = 8 << 10
+
+// head returns the part of payload sent before replies are read.
+func head(payload []byte) []byte {
+	return payload[:min(len(payload), headBytes)]
+}
+
+// dispatchRead acquires a backend for a fresh read and writes the head of the
+// request to it, failing over across eligible replicas and then the primary
+// when a backend cannot be acquired or that write fails before any response
+// has reached the client. Because nothing has been streamed to the client yet,
+// such a retry is invisible to it. On success it returns the held connection,
+// the address it landed on, and the policy selection (routedAddr/routedFP) the
+// caller must Release after relaying; the caller sends the rest of the request.
+// ok is false only when every candidate (every eligible replica and the
+// primary) failed, in which case the caller rejects. A failure once the relay
+// has begun is not retried here (the client already holds bytes) and drops the
+// session as before.
 func (s *session) dispatchRead(ctx context.Context, user, database string, full []byte, fence uint64, fingerprint string) (held *backend.Conn, heldAddr, routedAddr, routedFP string, ok bool) {
 	exclude := map[string]bool{}
 	for {
 		target, routed := s.selectReadTarget(s.registry.Snapshot(), fence, fingerprint, exclude)
 		conn, err := s.manager.AcquireAt(ctx, user, database, target)
 		if err == nil {
-			_, werr := conn.NetConn().Write(full)
+			_, werr := conn.NetConn().Write(head(full))
 			if werr == nil {
 				if routed {
 					return conn, target, target, fingerprint, true
@@ -534,10 +557,10 @@ func relayFrontend(dst io.Writer, src io.Reader) (terminated bool, err error) {
 	}
 }
 
-// maxBufferedMessage bounds a frontend message that transaction mode buffers
-// whole (a query or the first extended-protocol message); larger traffic flows
-// through the streaming relay instead.
-const maxBufferedMessage = 64 << 20
+// maxBufferedMessage bounds a frontend message that routing buffers whole to
+// inspect it; larger traffic flows through the streaming relay instead. It's a
+// variable so tests can shrink it.
+var maxBufferedMessage = 64 << 20
 
 // readMessage reads one whole length-prefixed message and returns its type byte
 // and full bytes (header included), for forwarding.
@@ -551,7 +574,7 @@ func readMessage(r io.Reader) (msgType byte, full []byte, err error) {
 		return 0, nil, fmt.Errorf("proxy: message length %d below minimum", length)
 	}
 	bodyLen := length - 4
-	if bodyLen > maxBufferedMessage {
+	if int64(bodyLen) > int64(maxBufferedMessage) {
 		return 0, nil, fmt.Errorf("proxy: message body %d exceeds the buffered limit", bodyLen)
 	}
 	full = make([]byte, 5+bodyLen)
@@ -562,9 +585,20 @@ func readMessage(r io.Reader) (msgType byte, full []byte, err error) {
 	return header[0], full, nil
 }
 
+// replyInfo sums up a relayed reply.
+type replyInfo struct {
+	status protocol.TxStatus // from the last ReadyForQuery
+	// copyIn is set when the relay stopped at a CopyInResponse or
+	// CopyBothResponse.
+	copyIn bool
+	// errored is set when any ErrorResponse went by. After one, the server
+	// skips the rest of that unit up to its Sync, Parse messages included.
+	errored bool
+	parses  int // ParseComplete messages relayed (a swallowed one isn't counted)
+}
+
 // relayResponses forwards backend messages from src to dst until it has passed
-// on `replies` ReadyForQuery messages, and returns the last one's transaction
-// status. Large bodies are streamed, not buffered.
+// on `replies` ReadyForQuery messages. Large bodies are streamed, not buffered.
 //
 // With swallowParse it drops the first ParseComplete, if that's the first reply
 // to arrive: it answers a Parse pgpilot replayed, which the client never sent.
@@ -572,15 +606,15 @@ func readMessage(r io.Reader) (msgType byte, full []byte, err error) {
 // It stops early, with copyIn set, right after relaying a CopyInResponse or
 // CopyBothResponse. The backend is then waiting on client data, and only a
 // continuous relay can carry that.
-func relayResponses(dst io.Writer, src io.Reader, replies int, swallowParse bool) (status protocol.TxStatus, copyIn bool, err error) {
+func relayResponses(dst io.Writer, src io.Reader, replies int, swallowParse bool) (info replyInfo, err error) {
 	var header [5]byte
 	for {
 		if _, err := io.ReadFull(src, header[:]); err != nil {
-			return 0, false, err
+			return info, err
 		}
 		length := binary.BigEndian.Uint32(header[1:5])
 		if length < 4 {
-			return 0, false, fmt.Errorf("proxy: backend message length %d below minimum", length)
+			return info, fmt.Errorf("proxy: backend message length %d below minimum", length)
 		}
 		bodyLen := int64(length - 4)
 		msgType := header[0]
@@ -589,42 +623,50 @@ func relayResponses(dst io.Writer, src io.Reader, replies int, swallowParse bool
 			swallowParse = false
 			if msgType == protocol.MsgParseComplete {
 				if _, err := io.CopyN(io.Discard, src, bodyLen); err != nil {
-					return 0, false, err
+					return info, err
 				}
 				continue
 			}
 		}
 
+		switch msgType {
+		case protocol.MsgParseComplete:
+			info.parses++
+		case protocol.MsgErrorResponse:
+			info.errored = true
+		}
+
 		if _, err := dst.Write(header[:]); err != nil {
-			return 0, false, err
+			return info, err
 		}
 		if msgType == protocol.MsgReadyForQuery {
 			if bodyLen < 1 {
-				return 0, false, fmt.Errorf("proxy: empty ReadyForQuery")
+				return info, fmt.Errorf("proxy: empty ReadyForQuery")
 			}
 			var st [1]byte
 			if _, err := io.ReadFull(src, st[:]); err != nil {
-				return 0, false, err
+				return info, err
 			}
 			if _, err := dst.Write(st[:]); err != nil {
-				return 0, false, err
+				return info, err
 			}
 			if bodyLen > 1 {
 				if _, err := io.CopyN(dst, src, bodyLen-1); err != nil {
-					return 0, false, err
+					return info, err
 				}
 			}
-			status = protocol.TxStatus(st[0])
+			info.status = protocol.TxStatus(st[0])
 			if replies--; replies <= 0 {
-				return status, false, nil
+				return info, nil
 			}
 			continue
 		}
 		if _, err := io.CopyN(dst, src, bodyLen); err != nil {
-			return 0, false, err
+			return info, err
 		}
 		if msgType == protocol.MsgCopyInResponse || msgType == protocol.MsgCopyBothResponse {
-			return status, true, nil
+			info.copyIn = true
+			return info, nil
 		}
 	}
 }

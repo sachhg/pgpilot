@@ -37,6 +37,8 @@ type fakePG struct {
 	replica bool
 	ln      net.Listener
 	lsn     atomic.Uint64 // current WAL position (primary) or replayed one (replica)
+	// lsnFails makes pg_current_wal_lsn() fail, like a primary in trouble.
+	lsnFails atomic.Bool
 
 	mu     sync.Mutex
 	nextID int      // connection counter, for row tags
@@ -295,6 +297,8 @@ func (fc *fakeConn) run(sql string, extended bool) {
 		fc.stmts = map[string]string{}
 		fc.portals = map[string]string{}
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DISCARD ALL")})
+	case upper == "SELECT PG_CURRENT_WAL_LSN()" && f.lsnFails.Load():
+		fc.fail("XX000", "could not read the WAL position", extended)
 	case upper == "SELECT PG_CURRENT_WAL_LSN()":
 		be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("lsn"), DataTypeOID: 25}}})
 		be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte(fmt.Sprintf("0/%X", f.lsn.Load()))}})

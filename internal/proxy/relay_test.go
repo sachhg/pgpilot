@@ -37,12 +37,15 @@ func TestRelayResponses_CountsReadyForQuery(t *testing.T) {
 	src := bytes.NewReader(bytes.Join([][]byte{first, second, extra}, nil))
 
 	var dst bytes.Buffer
-	status, copyIn, err := relayResponses(&dst, src, 2, false)
-	if err != nil || copyIn {
-		t.Fatalf("relayResponses: copyIn=%v err=%v", copyIn, err)
+	info, err := relayResponses(&dst, src, 2, false)
+	if err != nil || info.copyIn {
+		t.Fatalf("relayResponses: copyIn=%v err=%v", info.copyIn, err)
 	}
-	if status != protocol.StatusInTx {
-		t.Errorf("status = %q, want the last ReadyForQuery's T", byte(status))
+	if info.status != protocol.StatusInTx {
+		t.Errorf("status = %q, want the last ReadyForQuery's T", byte(info.status))
+	}
+	if info.parses != 1 || info.errored {
+		t.Errorf("parses=%d errored=%v, want 1 and false", info.parses, info.errored)
 	}
 	if want := append(append([]byte{}, first...), second...); !bytes.Equal(dst.Bytes(), want) {
 		t.Errorf("relayed %x\nwant %x", dst.Bytes(), want)
@@ -61,8 +64,12 @@ func TestRelayResponses_SwallowsReplayedParseComplete(t *testing.T) {
 	in := bytes.Join([][]byte{notice, backendWire(t, &pgproto3.ParseComplete{}), rest}, nil)
 
 	var dst bytes.Buffer
-	if _, _, err := relayResponses(&dst, bytes.NewReader(in), 1, true); err != nil {
+	info, err := relayResponses(&dst, bytes.NewReader(in), 1, true)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if info.parses != 0 {
+		t.Errorf("parses = %d, want the swallowed one left out", info.parses)
 	}
 	// The notice is async and passes through; the replayed ParseComplete is dropped.
 	if want := append(append([]byte{}, notice...), rest...); !bytes.Equal(dst.Bytes(), want) {
@@ -77,8 +84,12 @@ func TestRelayResponses_KeepsErrorWhenReplayFails(t *testing.T) {
 		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42P01", Message: "gone"},
 		&pgproto3.ReadyForQuery{TxStatus: 'I'})
 	var dst bytes.Buffer
-	if _, _, err := relayResponses(&dst, bytes.NewReader(in), 1, true); err != nil {
+	info, err := relayResponses(&dst, bytes.NewReader(in), 1, true)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !info.errored {
+		t.Error("errored not set after an ErrorResponse")
 	}
 	if !bytes.Equal(dst.Bytes(), in) {
 		t.Errorf("relayed %x\nwant %x", dst.Bytes(), in)
@@ -93,9 +104,9 @@ func TestRelayResponses_StopsAtCopyIn(t *testing.T) {
 	src := bytes.NewReader(append(append([]byte{}, copyIn...), after...))
 
 	var dst bytes.Buffer
-	_, gotCopy, err := relayResponses(&dst, src, 1, false)
-	if err != nil || !gotCopy {
-		t.Fatalf("copyIn=%v err=%v, want a stop at CopyInResponse", gotCopy, err)
+	info, err := relayResponses(&dst, src, 1, false)
+	if err != nil || !info.copyIn {
+		t.Fatalf("copyIn=%v err=%v, want a stop at CopyInResponse", info.copyIn, err)
 	}
 	if !bytes.Equal(dst.Bytes(), copyIn) {
 		t.Errorf("relayed %x\nwant everything through the CopyInResponse", dst.Bytes())

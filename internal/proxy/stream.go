@@ -14,12 +14,14 @@ import (
 // output now and may not send the rest of the batch until it gets it, so
 // routing can't wait for the whole batch. It sends the batch to the backend the
 // session holds, or else to the primary, since nothing says the rest of the
-// batch will be a read. Then it forwards the client's messages as they come
-// while a second goroutine relays the backend's output, until the Sync that
-// ends the batch has gone through and its ReadyForQuery has come back.
+// batch will be a read. A second goroutine relays the backend's output while
+// the client's messages are forwarded as they come, until the Sync that ends
+// the batch has gone through and its ReadyForQuery has come back.
 //
-// If the backend goes into COPY partway through, the session pins to it and
-// relays continuously, like the fallback does.
+// Some things end the stream early and pin the session to the backend, with
+// the continuous relay taking over: the backend going into COPY, and a simple
+// Query or FunctionCall before the Sync. Those get a ReadyForQuery of their
+// own, which this stream doesn't wait for.
 func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (done bool, err error) {
 	primary := s.cfg.Primary
 	w := s.batchWork(st, b)
@@ -38,21 +40,17 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 
 	conn := st.held.NetConn()
 	start := time.Now()
-	if _, err := conn.Write(w.payload); err != nil {
-		st.discard(s)
-		return true, nil
-	}
 
 	type result struct {
-		status protocol.TxStatus
-		err    error
+		info replyInfo
+		err  error
 	}
 	replied := make(chan result, 1)
 	copying := make(chan struct{}) // closed when the backend goes into COPY
 	beDone := make(chan struct{})  // closed when the relay after COPY returns
 	go func() {
-		status, copyIn, err := relayResponses(s.client, conn, 1, w.swallowParse)
-		if copyIn {
+		info, err := relayResponses(s.client, conn, 1, w.swallowParse)
+		if info.copyIn {
 			close(copying)
 			defer close(beDone)
 			_ = protocol.Relay(s.client, conn, s.trackBackend)
@@ -62,13 +60,13 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		if err != nil {
 			_ = s.client.Close() // unblock the client read below
 		}
-		replied <- result{status, err}
+		replied <- result{info, err}
 	}()
 
 	// abandon stops the backend relay and drops the backend after the client
 	// went away or a write to the backend failed.
 	abandon := func() (bool, error) {
-		_ = conn.SetReadDeadline(time.Now())
+		_ = conn.SetDeadline(time.Now())
 		select {
 		case <-replied:
 		case <-beDone:
@@ -77,7 +75,14 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		return true, nil
 	}
 
-	for synced := false; !synced; {
+	// The relay is already running, so this write can't deadlock against a
+	// backend that is waiting for its output to be read.
+	if _, err := conn.Write(w.payload); err != nil {
+		return abandon()
+	}
+
+	pinNow := ""
+	for synced := false; !synced && pinNow == ""; {
 		n, err := nextBodyLen(s.in)
 		if err != nil {
 			return abandon()
@@ -91,29 +96,50 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 			continue
 		}
 		msgType, full, err := readMessage(s.in)
-		if err != nil || msgType == protocol.MsgTerminate {
+		if err != nil {
 			return abandon()
+		}
+		if msgType == protocol.MsgTerminate {
+			// Close the batch so the backend comes back to ReadyForQuery, and
+			// treat it as the clean exit it is.
+			full = []byte{protocol.MsgSync, 0, 0, 0, 4}
+			st.terminated = true
 		}
 		b.add(msgType, full)
 		if _, err := conn.Write(full); err != nil {
 			return abandon()
 		}
-		synced = msgType == protocol.MsgSync
+		switch msgType {
+		case protocol.MsgQuery, protocol.MsgFunctionCall:
+			pinNow = "simple query or function call before Sync"
+		case protocol.MsgTerminate:
+			synced = true
+		default:
+			synced = msgType == protocol.MsgSync
+		}
 	}
 
 	select {
 	case <-copying:
-		s.log.Debug("pinning session to its backend", "reason", "COPY", "backend", st.heldAddr)
-		clean := s.relayClient(ctx, conn, beDone)
-		s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
-		st.drop()
-		return true, nil
+		return s.pinStream(ctx, st, beDone, "COPY")
 	case r := <-replied:
 		if !st.txPooling {
 			s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), time.Since(start).Seconds())
 		}
 		if r.err != nil {
 			st.discard(s)
+			return true, nil
+		}
+		if st.terminated {
+			return true, nil // serveRoutes resets or discards the backend
+		}
+		if pinNow != "" {
+			// That was the Query's or FunctionCall's ReadyForQuery. The batch is
+			// still open on the backend, so stay on it for good.
+			s.log.Debug("pinning session to its backend", "reason", pinNow, "backend", st.heldAddr)
+			clean := s.relayPooled(ctx, st.held, nil, false)
+			s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
+			st.drop()
 			return true, nil
 		}
 		// Classify everything the batch turned out to hold. A named statement
@@ -127,12 +153,22 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		if class == classify.Write && b.executes && st.heldAddr == primary {
 			st.wroteThisTx = true
 		}
-		if s.settle(ctx, st, r.status, breaks) {
+		if s.settle(ctx, st, r.info.status, breaks) {
 			return true, nil
 		}
-		st.noteUnnamed(b)
+		st.noteUnnamed(b, r.info)
 		return false, nil
 	}
+}
+
+// pinStream hands a stream whose backend relay has gone continuous over to the
+// continuous client relay, pinning the session to the backend for good.
+func (s *session) pinStream(ctx context.Context, st *routeState, beDone <-chan struct{}, reason string) (bool, error) {
+	s.log.Debug("pinning session to its backend", "reason", reason, "backend", st.heldAddr)
+	clean := s.relayClient(ctx, st.held.NetConn(), beDone, nil)
+	s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
+	st.drop()
+	return true, nil
 }
 
 // recordFlushDecision records where a Flush batch went. A read that started a

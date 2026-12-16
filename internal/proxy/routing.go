@@ -2,6 +2,9 @@ package proxy
 
 import (
 	"context"
+	"errors"
+	"math"
+	"net"
 	"sync"
 	"time"
 
@@ -34,6 +37,12 @@ type routeState struct {
 	wroteThisTx bool
 	// fence is the WAL position a read must not land behind.
 	fence uint64
+	// fenceStale is set when reading the primary's WAL position failed after
+	// a write. Until a read succeeds, strict reads can't trust fence.
+	fenceStale bool
+
+	// terminated is set when the client sent Terminate, a clean exit.
+	terminated bool
 
 	// unnamed is the session's unnamed prepared statement, nil when it has
 	// none.
@@ -53,6 +62,15 @@ type unnamedStmt struct {
 	// on is the connection that has the statement right now, nil once that
 	// connection goes back to the pool.
 	on *backend.Conn
+}
+
+// readFence is the fence reads are checked against: the real one, or one no
+// replica can meet while it's stale, which sends strict reads to the primary.
+func (st *routeState) readFence() uint64 {
+	if st.fenceStale {
+		return math.MaxUint64
+	}
+	return st.fence
 }
 
 // release returns the held backend to its pool between transactions. A
@@ -93,9 +111,13 @@ func (st *routeState) replay(b *batch) (payload []byte, swallow bool) {
 }
 
 // noteUnnamed updates the unnamed statement once b has run without the session
-// pinning.
-func (st *routeState) noteUnnamed(b *batch) {
+// pinning. If something in the batch failed and not every Parse completed, the
+// server skipped some of them and routing can't tell which statement it has,
+// so it forgets it: replaying the wrong one would be worse than an error.
+func (st *routeState) noteUnnamed(b *batch, info replyInfo) {
 	switch {
+	case info.errored && info.parses < len(b.sqls):
+		st.unnamed = nil
 	case b.lastParse != nil:
 		last := len(b.sqls) - 1
 		st.unnamed = &unnamedStmt{
@@ -158,7 +180,6 @@ func (s *session) serveTransaction(ctx context.Context, user, database string, i
 
 // serveRoutes is the per-request loop behind serveRouting and serveTransaction.
 func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
-	terminated := false
 	watchDone := make(chan struct{})
 	var watcher sync.WaitGroup
 	watcher.Add(1)
@@ -175,7 +196,7 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 		watcher.Wait()
 		switch {
 		case st.held == nil:
-		case terminated && st.txPooling:
+		case st.terminated && st.txPooling:
 			// A clean exit mid-transaction: roll back, reset and reuse it.
 			s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, true)
 			st.drop()
@@ -185,12 +206,20 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 	}()
 
 	for {
+		n, err := nextBodyLen(s.in)
+		if err != nil {
+			return nil
+		}
+		if n > maxBufferedMessage {
+			// Too big to buffer and inspect: pin and let the relay stream it.
+			return s.pinExtended(ctx, st, &batch{unroutable: "message too large to buffer"})
+		}
 		msgType, full, err := readMessage(s.in)
 		if err != nil {
 			return nil
 		}
 		if msgType == protocol.MsgTerminate {
-			terminated = true
+			st.terminated = true
 			return nil
 		}
 		if msgType == protocol.MsgQuery {
@@ -199,18 +228,25 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 			sql := queryString(full)
 			class, breaks := classifySQL(sql)
 			w := work{payload: full, class: class, sql: sql, replies: 1, breaks: breaks, writes: class == classify.Write}
-			if done, err := s.dispatch(ctx, st, w); done {
+			if _, done, err := s.dispatch(ctx, st, w); done {
 				return err
 			}
 			continue
 		}
 
 		b, err := readBatch(s.in, msgType, full)
+		if errors.Is(err, errClientTerminated) {
+			st.terminated = true // nothing of the batch was sent yet
+			return nil
+		}
 		if err != nil {
-			return nil // client gone, or it terminated mid-batch
+			return nil
 		}
 		if b.unroutable != "" {
 			return s.pinExtended(ctx, st, b)
+		}
+		if b.flush && len(b.raw) == 5 {
+			continue // a lone Flush: nothing is pending, so there's nothing to do
 		}
 		if b.flush {
 			if done, err := s.streamBatch(ctx, st, b); done {
@@ -219,10 +255,11 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 			continue
 		}
 		takePipelined(s.in, b)
-		if done, err := s.dispatch(ctx, st, s.batchWork(st, b)); done {
+		info, done, err := s.dispatch(ctx, st, s.batchWork(st, b))
+		if done {
 			return err
 		}
-		st.noteUnnamed(b)
+		st.noteUnnamed(b, info)
 	}
 }
 
@@ -320,11 +357,7 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 	}
 	s.log.Debug("pinning session to its backend", "reason", b.unroutable, "backend", st.heldAddr)
 	payload, swallow := st.replay(b)
-	if _, err := st.held.NetConn().Write(payload); err != nil {
-		st.discard(s)
-		return nil
-	}
-	clean := s.relayPooled(ctx, st.held, swallow)
+	clean := s.relayPooled(ctx, st.held, payload, swallow)
 	s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
 	st.drop()
 	return nil
@@ -340,8 +373,9 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 // committed write and releases the backend.
 //
 // done reports that the session is over: it pinned and has finished relaying,
-// or a backend failed. err is set only when the client was rejected.
-func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bool, err error) {
+// or a backend failed. err is set only when the client was rejected. info sums
+// up the reply.
+func (s *session) dispatch(ctx context.Context, st *routeState, w work) (info replyInfo, done bool, err error) {
 	primary := s.cfg.Primary
 
 	// A read that the policy places on a replica owes exactly one Release,
@@ -350,7 +384,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	// and reads that fall back to the primary (no Choose happened).
 	var routedAddr, routedFP string
 	newlyHeld := false
-	sent := false
+	rest := w.payload
 	if st.held == nil {
 		newlyHeld = true
 		if w.class == classify.Read && !st.txPooling {
@@ -359,15 +393,15 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 				fp = classify.Fingerprint(w.sql)
 			}
 			var ok bool
-			st.held, st.heldAddr, routedAddr, routedFP, ok = s.dispatchRead(ctx, st.user, st.database, w.payload, st.fence, fp)
+			st.held, st.heldAddr, routedAddr, routedFP, ok = s.dispatchRead(ctx, st.user, st.database, w.payload, st.readFence(), fp)
 			if !ok {
-				return true, s.reject("53300", "could not acquire a backend connection")
+				return info, true, s.reject("53300", "could not acquire a backend connection")
 			}
-			sent = true // dispatchRead already wrote the request
+			rest = w.payload[len(head(w.payload)):] // dispatchRead sent the head
 		} else {
 			conn, err := s.manager.AcquireAt(ctx, st.user, st.database, primary)
 			if err != nil {
-				return true, s.reject("53300", "could not acquire a backend connection")
+				return info, true, s.reject("53300", "could not acquire a backend connection")
 			}
 			st.held, st.heldAddr = conn, primary
 		}
@@ -380,13 +414,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	}
 
 	start := time.Now()
-	if !sent {
-		if _, err := st.held.NetConn().Write(w.payload); err != nil {
-			st.discard(s)
-			return true, nil
-		}
-	}
-	status, copyIn, err := relayResponses(s.client, st.held.NetConn(), w.replies, w.swallowParse)
+	info, err = s.exchange(ctx, st.held.NetConn(), rest, w.replies, w.swallowParse)
 	elapsed := time.Since(start)
 	if routedAddr != "" {
 		// The read has run to ReadyForQuery; release it whatever the outcome.
@@ -397,18 +425,47 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	}
 	if err != nil {
 		st.discard(s)
-		return true, nil
+		return info, true, nil
 	}
-	if copyIn {
+	if info.copyIn {
 		// COPY FROM STDIN: the backend now waits on data only the client can
 		// send, so pin and relay continuously.
 		s.log.Debug("pinning session to its backend", "reason", "COPY", "backend", st.heldAddr)
-		clean := s.relayPooled(ctx, st.held, false)
+		clean := s.relayPooled(ctx, st.held, nil, false)
 		s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
 		st.drop()
-		return true, nil
+		return info, true, nil
 	}
-	return s.settle(ctx, st, status, w.breaks), nil
+	return info, s.settle(ctx, st, info.status, w.breaks), nil
+}
+
+// exchange sends rest of a request to conn from a goroutine while it relays
+// the replies, so a request bigger than the socket buffers can't deadlock: a
+// backend busy sending replies stops reading until they're read. Cancelling
+// ctx unblocks both directions, and then the connection must be discarded.
+func (s *session) exchange(ctx context.Context, conn net.Conn, rest []byte, replies int, swallowParse bool) (replyInfo, error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	var wrote chan error
+	if len(rest) > 0 {
+		wrote = make(chan error, 1)
+		go func() {
+			_, err := conn.Write(rest)
+			wrote <- err
+		}()
+	}
+	info, err := relayResponses(s.client, conn, replies, swallowParse)
+	if wrote != nil {
+		if err != nil {
+			_ = conn.SetWriteDeadline(time.Now()) // the backend isn't reading any more
+		}
+		if werr := <-wrote; err == nil {
+			err = werr
+		}
+	}
+	if !stop() && err == nil {
+		err = ctx.Err() // the deadline is set on conn now
+	}
+	return info, err
 }
 
 // settle decides what happens to the held backend once a request's reply has
@@ -416,7 +473,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 func (s *session) settle(ctx context.Context, st *routeState, status protocol.TxStatus, breaks bool) (done bool) {
 	if breaks {
 		s.log.Debug("pinning session to its backend", "backend", st.heldAddr)
-		clean := s.relayPooled(ctx, st.held, false)
+		clean := s.relayPooled(ctx, st.held, nil, false)
 		s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
 		st.drop()
 		return true
@@ -429,8 +486,20 @@ func (s *session) settle(ctx context.Context, st *routeState, status protocol.Tx
 		st.drop()
 		return false
 	}
-	if st.heldAddr == s.cfg.Primary && st.wroteThisTx {
-		if lsn, err := s.primaryLSN(ctx, st.held); err == nil && lsn > st.fence {
+	if st.heldAddr == s.cfg.Primary && (st.wroteThisTx || st.fenceStale) {
+		st.wroteThisTx = false
+		lsn, err := s.primaryLSN(ctx, st.held)
+		if err != nil {
+			// The fence can't be trusted now, so strict reads go to the primary
+			// until it can be read again. The failed query may have left the
+			// connection partway through a reply, so it can't be reused.
+			s.log.Warn("could not read the primary's WAL position", "error", err)
+			st.fenceStale = true
+			st.discard(s)
+			return false
+		}
+		st.fenceStale = false
+		if lsn > st.fence {
 			st.fence = lsn
 			s.log.Debug("advanced write fence", "lsn", lsn)
 		}
