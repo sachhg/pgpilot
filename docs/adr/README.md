@@ -18,6 +18,7 @@ explain *why* it ended up that way.
 | [0010](0010-observability.md) | Observability: metrics, logging, profiling | 9 |
 | [0011](0011-benchmark-methodology.md) | Benchmark methodology | 11 |
 | [0012](0012-fault-tolerance.md) | Fault tolerance: read failover and fault injection | 10 |
+| [0013](0013-extended-protocol-routing.md) | Route unnamed extended-protocol batches | 14 |
 
 ## Format
 

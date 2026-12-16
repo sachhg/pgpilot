@@ -4,7 +4,8 @@ Date: 2026-07-23
 
 ## Status
 
-Accepted.
+Accepted. Extended-protocol pinning superseded by
+[ADR 0013](0013-extended-protocol-routing.md).
 
 ## Context
 
