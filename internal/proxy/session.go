@@ -770,41 +770,89 @@ func readMessage(r io.Reader) (msgType byte, full []byte, err error) {
 // next ReadyForQuery, whose transaction-status byte it returns. Large message
 // bodies are streamed rather than buffered.
 func relayResponse(dst io.Writer, src io.Reader) (protocol.TxStatus, error) {
+	for {
+		status, copyIn, err := relayResponses(dst, src, 1, false)
+		if err != nil || !copyIn {
+			return status, err
+		}
+	}
+}
+
+// relayResponses forwards backend messages from src to dst until it has passed
+// on `replies` ReadyForQuery messages, and returns the last one's transaction
+// status. Large bodies are streamed, not buffered.
+//
+// With swallowParse it drops the first ParseComplete, if that's the first reply
+// to arrive: it answers a Parse pgpilot replayed, which the client never sent.
+//
+// It stops early, with copyIn set, right after relaying a CopyInResponse or
+// CopyBothResponse. The backend is then waiting on client data, and only a
+// continuous relay can carry that.
+func relayResponses(dst io.Writer, src io.Reader, replies int, swallowParse bool) (status protocol.TxStatus, copyIn bool, err error) {
 	var header [5]byte
 	for {
 		if _, err := io.ReadFull(src, header[:]); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		length := binary.BigEndian.Uint32(header[1:5])
 		if length < 4 {
-			return 0, fmt.Errorf("proxy: backend message length %d below minimum", length)
-		}
-		if _, err := dst.Write(header[:]); err != nil {
-			return 0, err
+			return 0, false, fmt.Errorf("proxy: backend message length %d below minimum", length)
 		}
 		bodyLen := int64(length - 4)
-		if header[0] == protocol.MsgReadyForQuery {
+		msgType := header[0]
+
+		if swallowParse && !isAsyncMessage(msgType) {
+			swallowParse = false
+			if msgType == protocol.MsgParseComplete {
+				if _, err := io.CopyN(io.Discard, src, bodyLen); err != nil {
+					return 0, false, err
+				}
+				continue
+			}
+		}
+
+		if _, err := dst.Write(header[:]); err != nil {
+			return 0, false, err
+		}
+		if msgType == protocol.MsgReadyForQuery {
 			if bodyLen < 1 {
-				return 0, fmt.Errorf("proxy: empty ReadyForQuery")
+				return 0, false, fmt.Errorf("proxy: empty ReadyForQuery")
 			}
-			var status [1]byte
-			if _, err := io.ReadFull(src, status[:]); err != nil {
-				return 0, err
+			var st [1]byte
+			if _, err := io.ReadFull(src, st[:]); err != nil {
+				return 0, false, err
 			}
-			if _, err := dst.Write(status[:]); err != nil {
-				return 0, err
+			if _, err := dst.Write(st[:]); err != nil {
+				return 0, false, err
 			}
 			if bodyLen > 1 {
 				if _, err := io.CopyN(dst, src, bodyLen-1); err != nil {
-					return 0, err
+					return 0, false, err
 				}
 			}
-			return protocol.TxStatus(status[0]), nil
+			status = protocol.TxStatus(st[0])
+			if replies--; replies <= 0 {
+				return status, false, nil
+			}
+			continue
 		}
 		if _, err := io.CopyN(dst, src, bodyLen); err != nil {
-			return 0, err
+			return 0, false, err
+		}
+		if msgType == protocol.MsgCopyInResponse || msgType == protocol.MsgCopyBothResponse {
+			return status, true, nil
 		}
 	}
+}
+
+// isAsyncMessage reports whether a backend message type can show up at any
+// point, unprompted: a notice, a parameter change, or a notification.
+func isAsyncMessage(msgType byte) bool {
+	switch msgType {
+	case 'N', 'S', 'A': // NoticeResponse, ParameterStatus, NotificationResponse
+		return true
+	}
+	return false
 }
 
 // queryString extracts the SQL text from a simple Query message (type + length +
