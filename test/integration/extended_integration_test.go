@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -272,5 +273,121 @@ func TestExtended_TransactionModeMultiplexes(t *testing.T) {
 				t.Fatalf("client %d round %d: n=%d err=%v", i, round, n, err)
 			}
 		}
+	}
+}
+
+// TestExtended_LargeBatchDoesNotDeadlock sends batches big enough that the
+// replies fill the socket buffers before the request has all gone out. A
+// proxy that writes the whole request before reading replies deadlocks here;
+// a direct connection handles the biggest one in well under a second.
+func TestExtended_LargeBatchDoesNotDeadlock(t *testing.T) {
+	compose := requireCluster(t)
+	resumeReplication(t, compose)
+	for _, tc := range []struct{ n, pad, rep int }{{1000, 1024, 64}, {2000, 1024, 64}, {1000, 4096, 16}, {1000, 8 << 10, 8}} {
+		t.Run(fmt.Sprintf("%dx%dBx%d", tc.n, tc.pad, tc.rep), func(t *testing.T) {
+			port := startRoutingProxy(t, config.FenceRelaxed, nil, nil)
+			conn := connectPgx(t, port, pgx.QueryExecModeExec)
+			pad := strings.Repeat("x", tc.pad)
+			b := &pgx.Batch{}
+			for i := 0; i < tc.n; i++ {
+				b.Queue("SELECT repeat($1::text, $2::int)", pad, tc.rep)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			start := time.Now()
+			br := conn.SendBatch(ctx, b)
+			for i := 0; i < tc.n; i++ {
+				var s string
+				if err := br.QueryRow().Scan(&s); err != nil {
+					t.Fatalf("query %d after %v: %v", i, time.Since(start), err)
+				}
+				if len(s) != tc.pad*tc.rep {
+					t.Fatalf("query %d returned %d bytes, want %d", i, len(s), tc.pad*tc.rep)
+				}
+			}
+			if err := br.Close(); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("batch done in %v", time.Since(start))
+		})
+	}
+}
+
+// TestExtended_SetConfigDoesNotLeakAcrossSessions: a session GUC set through a
+// parameterized set_config is a read to the classifier. If it ran on a pooled
+// replica connection, the setting would reach the next client on it, which
+// for an app using row-level security is another tenant's data.
+func TestExtended_SetConfigDoesNotLeakAcrossSessions(t *testing.T) {
+	requireCluster(t)
+	port := startRoutingProxy(t, config.FenceRelaxed, nil, nil)
+	ctx := context.Background()
+	a := connectPgx(t, port, pgx.QueryExecModeExec)
+	b := connectPgx(t, port, pgx.QueryExecModeExec)
+	for i := 0; i < 6; i++ {
+		var set string
+		if err := a.QueryRow(ctx, "SELECT set_config('app.tenant', $1, false)", "tenant-a").Scan(&set); err != nil {
+			t.Fatal(err)
+		}
+		var seen string
+		if err := b.QueryRow(ctx, "SELECT coalesce(current_setting('app.tenant', true), '') || $1::text", "").Scan(&seen); err != nil {
+			t.Fatal(err)
+		}
+		if seen == "tenant-a" {
+			t.Fatalf("round %d: session b sees session a's app.tenant", i)
+		}
+		// a keeps its own setting.
+		var own string
+		if err := a.QueryRow(ctx, "SELECT current_setting('app.tenant') || $1::text", "").Scan(&own); err != nil {
+			t.Fatal(err)
+		}
+		if own != "tenant-a" {
+			t.Fatalf("round %d: session a lost its setting (%q)", i, own)
+		}
+	}
+}
+
+// TestExtended_TransactionModeKeepsSessionState: in transaction mode a
+// parameterized set_config or session advisory lock has to pin the session.
+// Otherwise DISCARD ALL wipes the setting, or releases the lock, before the
+// session's next batch.
+func TestExtended_TransactionModeKeepsSessionState(t *testing.T) {
+	requireCluster(t)
+	port := startProxy(t, config.ModeTransaction, 2)
+	ctx := context.Background()
+
+	a := connectPgx(t, port, pgx.QueryExecModeExec)
+	var set string
+	if err := a.QueryRow(ctx, "SELECT set_config('app.tenant', $1, false)", "tenant-a").Scan(&set); err != nil {
+		t.Fatal(err)
+	}
+	// Another client runs a batch in between and hands its backend back.
+	other := connectPgx(t, port, pgx.QueryExecModeExec)
+	var one int
+	if err := other.QueryRow(ctx, "SELECT $1::int", 1).Scan(&one); err != nil {
+		t.Fatal(err)
+	}
+	var seen string
+	if err := a.QueryRow(ctx, "SELECT coalesce(current_setting('app.tenant', true), '') || $1::text", "").Scan(&seen); err != nil {
+		t.Fatal(err)
+	}
+	if seen != "tenant-a" {
+		t.Fatalf("session's own app.tenant = %q after the next batch, want tenant-a", seen)
+	}
+
+	l := connectPgx(t, port, pgx.QueryExecModeExec)
+	var locked bool
+	if err := l.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", int64(4242)).Scan(&locked); err != nil || !locked {
+		t.Fatalf("lock: %v %v", locked, err)
+	}
+	var held int
+	if err := l.QueryRow(ctx,
+		"SELECT count(*)::int FROM pg_locks WHERE locktype = 'advisory' AND objid = $1 AND pid = pg_backend_pid()", 4242).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	if held != 1 {
+		t.Errorf("the lock isn't on the session's backend any more (count %d)", held)
+	}
+	if _, err := l.Exec(ctx, "SELECT pg_advisory_unlock($1)", int64(4242)); err != nil {
+		t.Fatal(err)
 	}
 }
