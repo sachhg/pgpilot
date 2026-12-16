@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- CI runs `make smoke` and `make itest` against the docker-compose cluster on
+  every push and pull request, so the integration suite no longer only runs on
+  a laptop.
+
+### Fixed
+
+- Replica healthchecks now pass only once the standby is streaming from the
+  primary, so `make up` hands back a cluster that's actually replicating.
+- The primary container maps `host.docker.internal` to the host gateway. The
+  integration tests rely on it, and plain Docker on Linux doesn't define it.
+
 ## [0.1.0] - 2026-07-31
 
 First tagged release. pgpilot is a transparent PostgreSQL router. It
