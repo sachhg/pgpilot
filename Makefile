@@ -4,6 +4,15 @@ BIN_DIR  := bin
 COMPOSE  := docker compose
 BENCH_COMPOSE := docker compose -f bench/docker-compose.bench.yml
 
+# Build metadata stamped into the binary. Override on the command line, e.g.
+# `make build VERSION=0.2.0`. The leading "v" of a tag is dropped.
+VERSION ?= $(patsubst v%,%,$(shell git describe --tags --always --dirty 2>/dev/null))
+ifeq ($(strip $(VERSION)),)
+VERSION := dev
+endif
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null)
+LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT)
+
 .DEFAULT_GOAL := help
 
 .PHONY: help build test lint fmt tidy up down bench bench-up bench-down bench-suite smoke itest clean
@@ -14,7 +23,7 @@ help: ## Show available targets
 
 build: ## Compile the pgpilot binary into bin/
 	@mkdir -p $(BIN_DIR)
-	go build -o $(BIN_DIR)/$(BINARY) $(CMD)
+	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) $(CMD)
 
 test: ## Run all tests with the race detector
 	go test -race ./...
