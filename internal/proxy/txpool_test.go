@@ -74,3 +74,24 @@ func TestTransactionMode_ExtendedTransactionHoldsBackend(t *testing.T) {
 		t.Errorf("COMMIT status %q", r.status)
 	}
 }
+
+func TestTransactionMode_SessionStatePins(t *testing.T) {
+	for _, sql := range []string{"SELECT set_config('app.tenant', $1, false)", "SELECT pg_advisory_lock($1)"} {
+		t.Run(sql, func(t *testing.T) {
+			fc, _ := startFakeTxProxy(t, 2)
+			a := fc.connect(t)
+			r := a.exec(sql)
+			if r.err != nil || len(r.conns) != 1 {
+				t.Fatalf("err=%v rows=%q", r.err, r.rows)
+			}
+			for i := 0; i < 3; i++ {
+				// If a weren't pinned, b would get a's connection after a
+				// DISCARD ALL and a would lose its setting or lock.
+				fc.connect(t).servedBy("SELECT 0")
+				if _, conn := a.servedOn("SELECT 1"); conn != r.conns[0] {
+					t.Fatalf("a moved from %s to %s", r.conns[0], conn)
+				}
+			}
+		})
+	}
+}

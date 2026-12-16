@@ -59,16 +59,65 @@ func TestRouting_ExtendedTransactionStaysOnOneBackend(t *testing.T) {
 	if r := c.exec("BEGIN"); r.status != 'T' {
 		t.Fatalf("BEGIN status %q, want T", r.status)
 	}
+	// Every statement has to run on the one connection that ran BEGIN. A
+	// second primary connection would report I and a different id.
+	var conn string
 	for i := 0; i < 3; i++ {
-		if got := c.servedBy("SELECT 1"); got != "primary" {
-			t.Fatalf("read inside a transaction served by %s, want the primary", got)
+		r := c.exec("SELECT 1")
+		if r.status != 'T' || len(r.conns) != 1 {
+			t.Fatalf("read %d inside the transaction: status %q rows %q", i, r.status, r.rows)
 		}
+		if conn == "" {
+			conn = r.conns[0]
+		}
+		if r.conns[0] != conn {
+			t.Fatalf("read %d ran on %s, earlier ones on %s", i, r.conns[0], conn)
+		}
+		// Another session in between must not take the transaction's backend.
+		fc.connect(t).servedBy("SELECT 0")
+	}
+	if !strings.HasPrefix(conn, "primary#") {
+		t.Errorf("transaction ran on %s, want a primary connection", conn)
 	}
 	if r := c.exec("COMMIT"); r.status != 'I' {
 		t.Fatalf("COMMIT status %q, want I", r.status)
 	}
 	if got := c.servedBy("SELECT 1"); !isReplica(got) {
 		t.Errorf("read after COMMIT served by %s, want a replica", got)
+	}
+}
+
+func TestRouting_SessionStateFromAReadPinsToPrimary(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT set_config('app.tenant', $1, false)",
+		"SELECT pg_advisory_lock($1)",
+		"SELECT pg_try_advisory_lock_shared($1)",
+	} {
+		for _, extended := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/extended=%v", sql, extended), func(t *testing.T) {
+				fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+				c := fc.connect(t)
+				var r reply
+				if extended {
+					r = c.exec(sql)
+				} else {
+					c.send(&pgproto3.Query{String: sql})
+					r = c.untilReady()
+				}
+				if r.err != nil || len(r.conns) != 1 {
+					t.Fatalf("err=%v rows=%q", r.err, r.rows)
+				}
+				pinned := r.conns[0]
+				if !strings.HasPrefix(pinned, "primary#") {
+					t.Fatalf("ran on %s, want the primary: a replica connection would go back to the pool with the state on it", pinned)
+				}
+				for i := 0; i < 3; i++ {
+					if _, conn := c.servedOn("SELECT 1"); conn != pinned {
+						t.Fatalf("read %d ran on %s, want the pinned %s", i, conn, pinned)
+					}
+				}
+			})
+		}
 	}
 }
 

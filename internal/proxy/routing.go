@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	pg "github.com/pganalyze/pg_query_go/v6"
+
 	"github.com/sachhg/pgpilot/internal/backend"
 	"github.com/sachhg/pgpilot/internal/classify"
 	"github.com/sachhg/pgpilot/internal/detect"
@@ -225,14 +227,19 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 }
 
 // classifySQL returns where a statement may run and whether it leaves session
-// state behind. Only writes can do the latter, so reads skip that parse.
+// state behind, from one parse. Session state means the session has to pin to
+// its backend, and pinning only ever happens on the primary, so a statement
+// that leaves state is routed as a write even when it only reads (SELECT
+// set_config(..., false), say). An unparseable statement is both.
 func classifySQL(sql string) (classify.Class, bool) {
-	class := classify.Classify(sql)
-	if class != classify.Write {
-		return class, false
+	result, err := pg.Parse(sql)
+	if err != nil {
+		return classify.Write, true
 	}
-	_, breaks := detect.BreaksTxPooling(sql)
-	return class, breaks
+	if _, breaks := detect.Statements(result.Stmts); breaks {
+		return classify.Write, true
+	}
+	return classify.Statements(result.Stmts), false
 }
 
 // classifyBatch classifies b as a whole, filling in b.classes and b.breaks for

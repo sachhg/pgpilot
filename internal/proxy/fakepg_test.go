@@ -38,10 +38,11 @@ type fakePG struct {
 	ln      net.Listener
 	lsn     atomic.Uint64 // current WAL position (primary) or replayed one (replica)
 
-	mu    sync.Mutex
-	execs []string // every statement run, in order
-	conns map[net.Conn]bool
-	wg    sync.WaitGroup
+	mu     sync.Mutex
+	nextID int      // connection counter, for row tags
+	execs  []string // every statement run, in order
+	conns  map[net.Conn]bool
+	wg     sync.WaitGroup
 }
 
 func startFakePG(t *testing.T, name string, replica bool) *fakePG {
@@ -106,6 +107,7 @@ func (f *fakePG) record(sql string) {
 // fakeConn is one client connection's server-side state.
 type fakeConn struct {
 	f        *fakePG
+	id       string // tags every row, so a test can tell connections apart
 	be       *pgproto3.Backend
 	tx       byte
 	stmts    map[string]string
@@ -118,7 +120,11 @@ func (f *fakePG) serve(c net.Conn) {
 	if err := f.startup(be); err != nil {
 		return
 	}
-	fc := &fakeConn{f: f, be: be, tx: 'I', stmts: map[string]string{}, portals: map[string]string{}}
+	f.mu.Lock()
+	f.nextID++
+	id := fmt.Sprintf("%s#%d", f.name, f.nextID)
+	f.mu.Unlock()
+	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, portals: map[string]string{}}
 	for {
 		msg, err := be.Receive()
 		if err != nil {
@@ -257,6 +263,7 @@ func fakeRowDescription() *pgproto3.RowDescription {
 	return &pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
 		{Name: []byte("server"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
 		{Name: []byte("sql"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
+		{Name: []byte("conn"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
 	}}
 }
 
@@ -296,7 +303,7 @@ func (fc *fakeConn) run(sql string, extended bool) {
 		if !extended {
 			be.Send(fakeRowDescription())
 		}
-		be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte(f.name), []byte(sql)}})
+		be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte(f.name), []byte(sql), []byte(fc.id)}})
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 	case strings.HasPrefix(upper, "SET"):
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SET")})
@@ -504,6 +511,7 @@ func (c *fakeClient) recv() pgproto3.BackendMessage {
 type reply struct {
 	msgs   []pgproto3.BackendMessage
 	rows   [][2]string // (server, sql) of each DataRow
+	conns  []string    // the connection that produced each DataRow
 	err    *pgproto3.ErrorResponse
 	status byte
 }
@@ -532,6 +540,9 @@ func (c *fakeClient) untilReady() reply {
 				row[i] = string(m.Values[i])
 			}
 			r.rows = append(r.rows, row)
+			if len(m.Values) > 2 {
+				r.conns = append(r.conns, string(m.Values[2]))
+			}
 			r.msgs = append(r.msgs, m)
 		case *pgproto3.ErrorResponse:
 			e := *m
@@ -553,14 +564,22 @@ func (c *fakeClient) exec(sql string) reply {
 // servedBy returns the server that ran the batch's single row.
 func (c *fakeClient) servedBy(sql string) string {
 	c.t.Helper()
+	server, _ := c.servedOn(sql)
+	return server
+}
+
+// servedOn returns the server and the connection that ran the batch's single
+// row.
+func (c *fakeClient) servedOn(sql string) (server, conn string) {
+	c.t.Helper()
 	r := c.exec(sql)
 	if r.err != nil {
 		c.t.Fatalf("%q failed: %s %s", sql, r.err.Code, r.err.Message)
 	}
-	if len(r.rows) != 1 {
+	if len(r.rows) != 1 || len(r.conns) != 1 {
 		c.t.Fatalf("%q returned %d rows, want 1", sql, len(r.rows))
 	}
-	return r.rows[0][0]
+	return r.rows[0][0], r.conns[0]
 }
 
 func isReplica(server string) bool { return strings.HasPrefix(server, "replica") }
