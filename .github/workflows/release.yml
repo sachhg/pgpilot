@@ -77,6 +77,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
+          # Take the newest patch release, as the golang image does, rather
+          # than whatever the runner has cached.
+          check-latest: true
           cache: true
       - name: Build
         env:
