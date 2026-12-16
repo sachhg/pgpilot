@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -46,7 +47,17 @@ type session struct {
 	metrics  *metrics.Metrics
 	log      *slog.Logger
 	tracker  *protocol.TxTracker
+
+	// in buffers everything read from the client after startup. Routing peeks
+	// at it to find extended-protocol batches the client has already
+	// pipelined, so every post-startup read has to go through it, or buffered
+	// bytes get lost.
+	in *bufio.Reader
 }
+
+// clientReadBuffer sizes the client read buffer. It bounds how much of a
+// pipeline routing can see ahead of the batch it is handling.
+const clientReadBuffer = 16 << 10
 
 // serve runs the session to completion.
 func (s *session) serve(ctx context.Context) error {
@@ -93,6 +104,7 @@ func (s *session) serve(ctx context.Context) error {
 		s.manager.Discard(user, database, be)
 		return fmt.Errorf("complete startup: %w", err)
 	}
+	s.in = bufio.NewReaderSize(s.client, clientReadBuffer)
 
 	if s.routing() {
 		// Routing mode: return the startup connection to the pool and route each
@@ -142,7 +154,7 @@ func (s *session) serveTransaction(ctx context.Context, user, database string, i
 	}()
 
 	for {
-		msgType, full, err := readMessage(s.client)
+		msgType, full, err := readMessage(s.in)
 		if err != nil {
 			return nil // client closed, shutdown, or read error ends the session
 		}
@@ -311,7 +323,7 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn) (clean bool
 		_ = s.client.Close() // unblock the frontend relay if the backend ends first
 	}()
 
-	terminated, feErr := relayFrontend(backendConn, s.client)
+	terminated, feErr := relayFrontend(backendConn, s.in)
 
 	select {
 	case <-beDone:
@@ -399,7 +411,7 @@ func (s *session) serveRouting(ctx context.Context, user, database string) error
 	}()
 
 	for {
-		msgType, full, err := readMessage(s.client)
+		msgType, full, err := readMessage(s.in)
 		if err != nil {
 			return nil
 		}
