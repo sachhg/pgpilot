@@ -183,6 +183,15 @@ primary). `fencing.mode` selects the trade-off:
 stale value under strict mode. Design in
 [`docs/adr/0008-lsn-fencing.md`](docs/adr/0008-lsn-fencing.md).
 
+The extended query protocol, which drivers like pgx, JDBC, psycopg 3 and
+node-postgres use for parameterized queries, is routed too. Everything up to
+each Sync is routed as one batch under the same rules, and batches a client
+pipelines stay on one backend so replies come back in order. That covers
+unnamed statements. A session that uses a named prepared statement or portal
+is still pinned to the primary, and a batch that sends Flush before Sync goes
+to the primary because the rest of it isn't visible yet. Design in
+[`docs/adr/0013-extended-protocol-routing.md`](docs/adr/0013-extended-protocol-routing.md).
+
 ### Routing policies
 
 Fencing decides which replicas *may* serve a read; `routing.policy` decides which
