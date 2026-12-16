@@ -13,8 +13,9 @@ import (
 )
 
 // maxBatchBytes caps how much of one extended-protocol batch routing buffers.
-// A bigger batch takes the pinning fallback, which streams instead.
-const maxBatchBytes = 64 << 20
+// A bigger batch takes the pinning fallback, which streams instead. It's a
+// variable so tests can shrink it.
+var maxBatchBytes = 64 << 20
 
 // errClientTerminated means the client sent Terminate partway through a batch.
 var errClientTerminated = errors.New("proxy: client terminated mid-batch")
@@ -148,7 +149,12 @@ func readBatch(r *bufio.Reader, msgType byte, full []byte) (*batch, error) {
 	b.raw = append(b.raw, full...)
 	b.add(msgType, full)
 	for !b.ended && b.unroutable == "" {
-		if len(b.raw) > maxBatchBytes {
+		n, err := nextBodyLen(r)
+		if err != nil {
+			return nil, err
+		}
+		if len(b.raw)+5+n > maxBatchBytes {
+			// Leave it unread: the fallback relay streams it.
 			b.unroutable = "batch too large to buffer"
 			break
 		}
@@ -163,6 +169,20 @@ func readBatch(r *bufio.Reader, msgType byte, full []byte) (*batch, error) {
 		b.add(t, m)
 	}
 	return b, nil
+}
+
+// nextBodyLen peeks at the next message's header and returns its body length,
+// without consuming anything.
+func nextBodyLen(r *bufio.Reader) (int, error) {
+	hdr, err := r.Peek(5)
+	if err != nil {
+		return 0, err
+	}
+	length := binary.BigEndian.Uint32(hdr[1:5])
+	if length < 4 {
+		return 0, fmt.Errorf("proxy: message length %d below minimum", length)
+	}
+	return int(length - 4), nil
 }
 
 // takePipelined appends to b each further unit the client has already sent: a

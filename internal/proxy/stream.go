@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/classify"
@@ -77,6 +78,18 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 	}
 
 	for synced := false; !synced; {
+		n, err := nextBodyLen(s.in)
+		if err != nil {
+			return abandon()
+		}
+		if n > maxBufferedMessage {
+			// Too big to inspect: pass it straight through and pin afterwards.
+			b.unroutable = "message too large to inspect"
+			if _, err := io.CopyN(conn, s.in, int64(5+n)); err != nil {
+				return abandon()
+			}
+			continue
+		}
 		msgType, full, err := readMessage(s.in)
 		if err != nil || msgType == protocol.MsgTerminate {
 			return abandon()

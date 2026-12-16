@@ -207,3 +207,19 @@ func TestTakePipelined_LeavesPartialAndFlushUnits(t *testing.T) {
 		t.Errorf("took a unit with a Flush in it (syncs=%d, buffered=%d)", b.syncs, r.Buffered())
 	}
 }
+
+func TestReadBatch_TooLargeLeavesTheRestUnread(t *testing.T) {
+	defer func(old int) { maxBatchBytes = old }(maxBatchBytes)
+	maxBatchBytes = 64
+
+	big := &pgproto3.Bind{Parameters: [][]byte{bytes.Repeat([]byte("x"), 100)}}
+	rest := wire(t, big, &pgproto3.Execute{}, &pgproto3.Sync{})
+	b, r := readTestBatch(t, append(wire(t, &pgproto3.Parse{Query: "SELECT $1"}), rest...))
+	if b.unroutable == "" {
+		t.Fatal("oversized batch is routable")
+	}
+	// The big message stays in the reader for the fallback to stream.
+	if r.Buffered() != len(rest) {
+		t.Errorf("buffered = %d, want the unread %d bytes", r.Buffered(), len(rest))
+	}
+}
