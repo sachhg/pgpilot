@@ -301,11 +301,14 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn) (clean bool
 		watcher.Wait()
 	}()
 
-	beDone := make(chan error, 1)
+	// beDone only signals that the backend relay has returned. Its error is not
+	// needed: if the backend ends on its own the connection is unusable whatever
+	// the cause, and otherwise we ended it ourselves with a read deadline.
+	beDone := make(chan struct{})
 	go func() {
-		err := protocol.Relay(s.client, backendConn, s.trackBackend)
+		defer close(beDone)
+		_ = protocol.Relay(s.client, backendConn, s.trackBackend)
 		_ = s.client.Close() // unblock the frontend relay if the backend ends first
-		beDone <- err
 	}()
 
 	terminated, feErr := relayFrontend(backendConn, s.client)
