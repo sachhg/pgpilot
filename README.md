@@ -40,15 +40,17 @@ The goal is to do one thing (correct, observable read/write routing) well.
 ## Status
 
 Early development, built in phases (see the roadmap). Not production-ready yet.
-pgpilot now **routes**: it authenticates each client with SCRAM-SHA-256, pools
-connections, classifies each query, and sends writes to the primary and reads to
-a replica, enforcing read-your-writes with a per-session LSN fence, and
-balances reads across eligible replicas with a selectable routing policy
-(round-robin, least-in-flight, or latency-scored), and **fails a read over** to a
-healthy backend rather than dropping the client when one is down. It exposes
-Prometheus metrics, per-session structured logs, and an optional pprof endpoint,
-and ships a reproducible [benchmark suite](#benchmarks) comparing it to a direct
-connection and to pgbouncer.
+
+pgpilot now **routes**. It authenticates each client with SCRAM-SHA-256, pools
+connections, and classifies each query. Writes go to the primary and reads go to
+a replica, with a per-session LSN fence enforcing read-your-writes. Reads are
+balanced across eligible replicas by a selectable routing policy (round-robin,
+least-in-flight, or latency-scored). When a backend is down, pgpilot **fails the
+read over** to a healthy one instead of dropping the client.
+
+It exposes Prometheus metrics, per-session structured logs, and an optional
+pprof endpoint. There's also a reproducible [benchmark suite](#benchmarks)
+comparing it to a direct connection and to pgbouncer.
 
 ## Roadmap
 
