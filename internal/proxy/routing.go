@@ -346,7 +346,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 			return true, nil
 		}
 	}
-	status, _, err := relayResponses(s.client, st.held.NetConn(), w.replies, w.swallowParse)
+	status, copyIn, err := relayResponses(s.client, st.held.NetConn(), w.replies, w.swallowParse)
 	elapsed := time.Since(start)
 	if routedAddr != "" {
 		// The read has run to ReadyForQuery; release it whatever the outcome.
@@ -355,6 +355,15 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), elapsed.Seconds())
 	if err != nil {
 		st.discard(s)
+		return true, nil
+	}
+	if copyIn {
+		// COPY FROM STDIN: the backend now waits on data only the client can
+		// send, so pin and relay continuously.
+		s.log.Debug("pinning session to its backend", "reason", "COPY", "backend", st.heldAddr)
+		clean := s.relayPooled(ctx, st.held, false)
+		s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
+		st.drop()
 		return true, nil
 	}
 	return s.settle(ctx, st, status, w.breaks), nil

@@ -270,3 +270,38 @@ func TestRouting_FlushWithNamedStatementPins(t *testing.T) {
 		t.Errorf("named statement after Flush: err=%v rows=%q", r.err, r.rows)
 	}
 }
+
+func TestRouting_CopyFromStdinPins(t *testing.T) {
+	for _, extended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("extended=%v", extended), func(t *testing.T) {
+			fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+			c := fc.connect(t)
+			if extended {
+				c.send(append(unnamedExec("COPY t FROM STDIN"), &pgproto3.Sync{})...)
+			} else {
+				c.send(&pgproto3.Query{String: "COPY t FROM STDIN"})
+			}
+			for {
+				msg := c.recv()
+				if _, ok := msg.(*pgproto3.CopyInResponse); ok {
+					break
+				}
+				if e, ok := msg.(*pgproto3.ErrorResponse); ok {
+					t.Fatalf("COPY failed: %s", e.Message)
+				}
+			}
+			// Without a hand-off to the continuous relay nobody reads this data.
+			c.send(&pgproto3.CopyData{Data: []byte("1\n")}, &pgproto3.CopyData{Data: []byte("2\n")}, &pgproto3.CopyDone{})
+			if extended {
+				c.send(&pgproto3.Sync{})
+			}
+			r := c.untilReady()
+			if r.err != nil {
+				t.Fatalf("COPY: %s", r.err.Message)
+			}
+			if got := c.servedBy("SELECT 1"); got != "primary" {
+				t.Errorf("read after COPY served by %s, want the pinned primary", got)
+			}
+		})
+	}
+}
