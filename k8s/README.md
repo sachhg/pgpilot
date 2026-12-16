@@ -3,14 +3,21 @@
 These manifests run pgpilot in front of an **existing** Postgres primary and its
 replicas. pgpilot does not manage the databases; it proxies to them.
 
-## Build and push the image
+## The image
+
+[`deployment.yaml`](deployment.yaml) pulls `ghcr.io/sachhg/pgpilot:0.2.0`, the
+multi-arch (amd64 and arm64) image built by the release workflow. There's
+nothing to build. To pin by digest or move to a newer release, change the
+`image:` line.
+
+If you'd rather build your own, from the repo root:
 
 ```sh
-docker build -t <registry>/pgpilot:0.1.0 .
-docker push <registry>/pgpilot:0.1.0
+docker build -t <registry>/pgpilot:<tag> --build-arg VERSION=<tag> .
+docker push <registry>/pgpilot:<tag>
 ```
 
-Then set that image in [`deployment.yaml`](deployment.yaml).
+and point `image:` at it.
 
 ## Configure
 
