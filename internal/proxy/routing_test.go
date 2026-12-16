@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -211,5 +212,61 @@ func TestRouting_ExtendedReadFailsOver(t *testing.T) {
 	}
 	if strings.Contains(scrapeMetrics(t, fc.metrics), "pgpilot_read_failovers_total 0") {
 		t.Error("no read failover recorded")
+	}
+}
+
+func TestRouting_FlushStreamsWithoutWaitingForSync(t *testing.T) {
+	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+	c := fc.connect(t)
+
+	// The client asks for the statement description now and sends nothing more
+	// until it has it. Waiting for Sync here would deadlock.
+	c.send(&pgproto3.Parse{Query: "SELECT 5"}, &pgproto3.Describe{ObjectType: 'S'}, &pgproto3.Flush{})
+	for _, want := range []pgproto3.BackendMessage{&pgproto3.ParseComplete{}, &pgproto3.ParameterDescription{}, &pgproto3.RowDescription{}} {
+		if got := c.recv(); fmt.Sprintf("%T", got) != fmt.Sprintf("%T", want) {
+			t.Fatalf("got %T before Sync, want %T", got, want)
+		}
+	}
+
+	// Then it finishes the batch. It ran on the primary: the rest of the batch
+	// couldn't be seen when the backend was picked.
+	c.send(&pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	r := c.untilReady()
+	if r.err != nil || len(r.rows) != 1 || r.rows[0] != [2]string{"primary", "SELECT 5"} {
+		t.Fatalf("rest of the batch: err=%v rows=%q", r.err, r.rows)
+	}
+	if !routingCount(t, fc.metrics, metrics.TargetPrimary, metrics.ReasonFlush) {
+		t.Error("no primary/flush routing decision recorded")
+	}
+
+	// The session isn't pinned: the next batch routes on its own, and binding
+	// the statement parsed in the Flush batch replays it.
+	if got := c.servedBy("SELECT 6"); !isReplica(got) {
+		t.Errorf("next read served by %s, want a replica", got)
+	}
+	c.send(&pgproto3.Parse{Query: "SELECT 8"}, &pgproto3.Flush{})
+	if got := c.recv(); fmt.Sprintf("%T", got) != "*pgproto3.ParseComplete" {
+		t.Fatalf("got %T, want ParseComplete", got)
+	}
+	c.send(&pgproto3.Sync{})
+	c.untilReady()
+	c.send(&pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err != nil || len(r.rows) != 1 || r.rows[0][1] != "SELECT 8" {
+		t.Errorf("bind after a Flush batch: err=%v rows=%q", r.err, r.rows)
+	}
+}
+
+func TestRouting_FlushWithNamedStatementPins(t *testing.T) {
+	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+	c := fc.connect(t)
+
+	c.send(&pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Flush{})
+	c.recv()
+	// A named statement shows up after the Flush, so it's on the primary now.
+	c.send(&pgproto3.Parse{Name: "s1", Query: "SELECT 9"}, &pgproto3.Sync{})
+	c.untilReady()
+	c.send(&pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err != nil || len(r.rows) != 1 || r.rows[0] != [2]string{"primary", "SELECT 9"} {
+		t.Errorf("named statement after Flush: err=%v rows=%q", r.err, r.rows)
 	}
 }

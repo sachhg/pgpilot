@@ -182,8 +182,10 @@ func (s *session) serveRouting(ctx context.Context, user, database string) error
 			return s.pinExtended(ctx, st, b)
 		}
 		if b.flush {
-			b.unroutable = "Flush before Sync"
-			return s.pinExtended(ctx, st, b)
+			if done, err := s.streamBatch(ctx, st, b); done {
+				return err
+			}
+			continue
 		}
 		takePipelined(s.in, b)
 		if done, err := s.dispatch(ctx, st, s.batchWork(st, b)); done {
