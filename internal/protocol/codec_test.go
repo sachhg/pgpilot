@@ -23,6 +23,8 @@ func TestRoundTrip_FrontendMessages(t *testing.T) {
 		{"Describe", &pgproto3.Describe{ObjectType: 'S', Name: "s1"}},
 		{"Execute", &pgproto3.Execute{Portal: "", MaxRows: 0}},
 		{"Sync", &pgproto3.Sync{}},
+		{"Close", &pgproto3.Close{ObjectType: 'S', Name: ""}},
+		{"Flush", &pgproto3.Flush{}},
 		{"Terminate", &pgproto3.Terminate{}},
 	}
 	for _, tc := range cases {
@@ -86,7 +88,7 @@ func TestDecode_MalformedDoesNotPanic(t *testing.T) {
 	// crash surfaced by FuzzDecodeFrontend (an empty Query body). Reaching the
 	// end of this test without panicking is the assertion.
 	bodies := [][]byte{nil, {}, {0x00}, {0xff, 0xff, 0xff}}
-	for _, ty := range []byte{MsgQuery, MsgParse, MsgBind, MsgDescribe, MsgExecute, MsgSync, MsgTerminate} {
+	for _, ty := range []byte{MsgQuery, MsgParse, MsgBind, MsgDescribe, MsgExecute, MsgSync, MsgClose, MsgFlush, MsgTerminate} {
 		for _, body := range bodies {
 			_, _ = DecodeFrontend(ty, body)
 		}
