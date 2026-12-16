@@ -35,9 +35,9 @@ func TestMarkdownTable(t *testing.T) {
 			t.Errorf("table missing %q:\n%s", want, table)
 		}
 	}
-	// A zero fence-fallback rate renders as a dash, not 0%.
-	if !strings.Contains(table, "| — |") {
-		t.Errorf("expected dash for zero fallback:\n%s", table)
+	// A zero fence-fallback rate renders as n/a, not 0%.
+	if !strings.Contains(table, "| n/a |") {
+		t.Errorf("expected n/a for zero fallback:\n%s", table)
 	}
 }
 
@@ -46,7 +46,7 @@ func TestLatencyChart_RendersTargets(t *testing.T) {
 		{Target: "direct", P50: time.Millisecond, P95: 2 * time.Millisecond, P99: 3 * time.Millisecond},
 	}
 	svg := latencyChart("readonly", rs)
-	for _, want := range []string{"<svg", "Latency — readonly", "p50", "p95", "p99", "direct"} {
+	for _, want := range []string{"<svg", "Latency: readonly", "p50", "p95", "p99", "direct"} {
 		if !strings.Contains(svg, want) {
 			t.Errorf("chart missing %q", want)
 		}

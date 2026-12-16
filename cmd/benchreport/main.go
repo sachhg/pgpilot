@@ -113,7 +113,7 @@ func markdownTable(rs []bench.Result) string {
 	b.WriteString("| target | tps | p50 | p95 | p99 | fence-fallback |\n")
 	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, r := range rs {
-		fallback := "—"
+		fallback := "n/a"
 		if r.FenceFallbackRate > 0 {
 			fallback = fmt.Sprintf("%.1f%%", r.FenceFallbackRate*100)
 		}
@@ -130,7 +130,7 @@ func throughputChart(scenario string, rs []bench.Result) string {
 		groups[i] = r.Target
 		vals[i] = r.TPS
 	}
-	return bench.BarChartSVG("Throughput — "+scenario, "transactions/sec", groups,
+	return bench.BarChartSVG("Throughput: "+scenario, "transactions/sec", groups,
 		[]bench.Series{{Name: "tps", Values: vals}})
 }
 
@@ -145,7 +145,7 @@ func latencyChart(scenario string, rs []bench.Result) string {
 		p95[i] = ms(r.P95)
 		p99[i] = ms(r.P99)
 	}
-	return bench.BarChartSVG("Latency — "+scenario, "milliseconds", groups, []bench.Series{
+	return bench.BarChartSVG("Latency: "+scenario, "milliseconds", groups, []bench.Series{
 		{Name: "p50", Values: p50},
 		{Name: "p95", Values: p95},
 		{Name: "p99", Values: p99},
