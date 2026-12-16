@@ -12,10 +12,11 @@ import (
 )
 
 // simpleProtocol makes pgx send simple Query messages rather than the extended
-// Parse/Bind/Execute. This matters for a fair benchmark: pgpilot routes only the
-// simple query protocol — the extended protocol pins a session to the primary by
-// design (ADR 0008) — and pgbouncer's transaction pooling dislikes server-side
-// prepared statements. Using it everywhere keeps the three targets comparable.
+// Parse/Bind/Execute. The published results were measured this way, back when
+// pgpilot only routed the simple protocol, and pgbouncer's transaction pooling
+// dislikes server-side prepared statements. pgpilot now routes unnamed
+// extended-protocol batches too (ADR 0013), but switching modes would change
+// the numbers, so the harness keeps simple protocol until the suite is rerun.
 func simpleProtocol(cfg *pgxpool.Config) {
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 }
