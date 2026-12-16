@@ -39,9 +39,31 @@ but it doesn't advance the fence, since nothing ran.
 **Only unnamed statements and portals.** A batch that names a statement or a
 portal anywhere (Parse, Bind, Describe, Execute, Close) takes the old path: pin
 to the primary and relay continuously. So do FunctionCall, a message type the
-batch reader doesn't expect, and a batch over 64 MiB. That fallback is one
-function, `pinExtended`, so named-statement tracking can replace it without
-touching the rest.
+batch reader doesn't expect, a batch over 64 MiB, and a single message too big
+to buffer. That fallback is one function, `pinExtended`, so named-statement
+tracking can replace it without touching the rest.
+
+That decides which clients get routed in this phase. pgx in its exec,
+describe-exec and cache-describe modes uses the unnamed statement, and so does
+node-postgres unless a query is given a name. pgx's default mode,
+cache-statement, prepares a named statement for every query, so a default pgx
+session still pins to the primary. pgjdbc and psycopg 3 start with unnamed
+statements and switch a query to a named one after it has run five times
+(`prepareThreshold`), so their sessions route at first and pin once some query
+gets hot. Routing named statements is the next phase.
+
+**Session state pins, whatever the class.** Before this, only a write could
+leave state behind as far as routing was concerned, so detection only ran on
+writes. With batches routed, `SELECT set_config('app.tenant', $1, false)` became
+a read that ran on a pooled replica connection and handed its setting to the
+next client on it, which for an app using row-level security is another
+tenant's data. Now every statement is parsed once and checked both ways.
+Detection (`internal/detect`) also covers set_config without a literal true
+for is_local, session-level advisory locks, CREATE TEMP TABLE ... AS, SELECT
+... INTO TEMP and WITH HOLD cursors. A statement that leaves state routes as a
+write, so it runs on the primary, and the session pins there. We didn't add a
+reset on every release instead: a DISCARD ALL per routed read costs a round
+trip each, and it would wipe state the session meant to keep.
 
 **Track the unnamed statement and replay it.** pgx's describe-exec mode sends
 Parse and Describe in one batch and Bind and Execute in the next, and the two
@@ -52,7 +74,19 @@ the client's last unnamed Parse along with its class, and when a batch binds or
 describes the unnamed statement on a backend that doesn't have it, the proxy
 puts that Parse in front of the batch and drops the ParseComplete it produces.
 The batch is routed by that statement's class. A simple query from the client
-forgets the statement, as the server does, and so does a Close of it.
+forgets the statement, as the server does, and so does a Close of it. After an
+ErrorResponse the server skips the rest of that unit up to its Sync, Parse
+included, so if a batch errored and fewer Parses completed than it sent,
+routing forgets the statement rather than guess which one the server kept.
+
+**Requests go out while replies come back.** A batch can be bigger than the
+socket buffers, and a backend that is sending replies stops reading once
+nobody reads them. So the proxy writes a request from a goroutine while it
+relays replies. A read writes its first 8 KiB first, synchronously, so a backend
+that has gone away still fails the write while the read can fail over. The
+fallback starts relaying replies before it sends the buffered batch, and
+cancelling the session's context puts a deadline on the backend connection, so
+a stuck write gives up on shutdown.
 
 **Pipelined batches share a backend.** After reading a batch, the proxy also
 takes any further Sync-terminated batches that are already sitting whole in its
@@ -68,7 +102,16 @@ there the proxy forwards client messages as they arrive while a second goroutine
 relays replies, until the closing Sync's ReadyForQuery. It can't go to a replica:
 the backend has to be chosen before the rest of the batch is visible, and a read
 followed by a write in one batch is legal (psycopg's pipeline mode does it).
-These count under a new `flush` routing reason.
+These count under a new `flush` routing reason. A simple Query or a
+FunctionCall arriving before the Sync gets a ReadyForQuery of its own while the
+batch is still open on the backend, so the session pins there and the
+continuous relay takes over. A Flush with nothing before it has nothing to
+flush and is dropped without taking a backend.
+
+**A fence that can't be read isn't trusted.** If `pg_current_wal_lsn()` fails
+after a write, the connection is discarded, since the failed query can leave
+it partway through a reply, and strict reads go to the primary until the
+position can be read again.
 
 **COPY pins when it starts.** When a reply shows the backend entering COPY FROM
 STDIN, the session hands off to the continuous relay on that backend, since the
@@ -92,6 +135,10 @@ pin through the same fallback.
 - Replay re-parses the statement on the backend. pgx's default exec mode sends
   Parse in every batch anyway, so that only costs anything for describe-exec
   style clients.
+- Detection only sees what the statement says. A user-defined function that
+  calls set_config or takes an advisory lock inside its body looks like a plain
+  read and can still leave state on a replica connection. Apps that do that
+  need session pooling or a SET in the SQL that pgpilot can see.
 - Small fidelity gaps. If a replayed Parse fails, the client sees that parse
   error rather than "unnamed prepared statement does not exist". In a Flush
   batch, a Bind of the earlier unnamed statement that only shows up after the

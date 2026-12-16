@@ -22,16 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pgpilot -version` now prints the commit and Go version along with the
   version. `make build` stamps them in from `git describe`; a plain
   `go build` reports `dev`.
-- Extended-protocol routing (Phase 14): parameterized queries from pgx, JDBC,
-  psycopg 3 and node-postgres no longer pin the session to the primary. Each
+- Extended-protocol routing (Phase 14): batches that use the unnamed
+  statement are routed instead of pinning the session to the primary. Each
   batch up to Sync is classified from its unnamed Parse messages and routed
   like a simple query: writes to the primary, reads to an eligible replica
   behind the fence, transactions held on one backend, read failover before any
-  reply is relayed. Pipelined batches stay on one backend. The session's
-  unnamed statement is replayed on a backend that doesn't have it. Transaction
-  pooling now multiplexes these batches too. Named prepared statements and
-  portals still pin to the primary. Rationale in
-  `docs/adr/0013-extended-protocol-routing.md`.
+  reply is relayed. Pipelined batches stay on one backend, and the session's
+  unnamed statement is replayed on a backend that doesn't have it. That covers
+  pgx in exec, describe-exec and cache-describe modes, node-postgres, and the
+  first executions of a query in pgjdbc and psycopg 3. Named prepared
+  statements still pin to the primary, which includes pgx's default
+  cache-statement mode and pgjdbc and psycopg 3 once a query has run five
+  times; routing those is Phase 15. Transaction pooling now multiplexes these
+  batches too. Rationale in `docs/adr/0013-extended-protocol-routing.md`.
 - A `flush` routing reason for extended-protocol batches that send Flush before
   Sync. They go to the primary.
 
@@ -47,6 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - COPY FROM STDIN no longer hangs a session in routing or transaction pooling
   mode. The session pins to its backend once the backend asks for COPY data.
+- Session-state detection runs on reads as well as writes, and now also
+  catches set_config without a literal true for is_local, session advisory
+  locks, CREATE TEMP TABLE ... AS, SELECT ... INTO TEMP and WITH HOLD cursors.
+  Such a statement runs on the primary and pins the session, so a setting like
+  `app.tenant` can't reach another client through a pooled connection.
+- If reading the primary's WAL position fails after a write, the connection is
+  discarded instead of going back to the pool mid-reply, and strict reads go
+  to the primary until the position can be read again.
 - Replica healthchecks now pass only once the standby is streaming from the
   primary, so `make up` hands back a cluster that's actually replicating.
 - The primary container maps `host.docker.internal` to the host gateway. The
