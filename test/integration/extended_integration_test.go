@@ -1,0 +1,276 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/sachhg/pgpilot/internal/config"
+	"github.com/sachhg/pgpilot/internal/router"
+)
+
+// connectPgx opens a pgx connection to the proxy on port that uses the given
+// query exec mode for every statement.
+func connectPgx(t *testing.T, port int, mode pgx.QueryExecMode) *pgx.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg, err := pgx.ParseConfig(fmt.Sprintf(
+		"host=127.0.0.1 port=%d user=%s password=%s dbname=%s sslmode=disable", port, pgUser, pgPass, pgDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DefaultQueryExecMode = mode
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pgx connect through the proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return conn
+}
+
+// inRecovery reports whether the backend that served the query is a replica.
+// The bool argument keeps pgx on the extended protocol.
+func inRecovery(t *testing.T, conn *pgx.Conn) bool {
+	t.Helper()
+	var replica bool
+	if err := conn.QueryRow(context.Background(), "SELECT pg_is_in_recovery() AND $1::bool", true).Scan(&replica); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return replica
+}
+
+func TestExtended_UnnamedReadsLandOnReplicas(t *testing.T) {
+	requireCluster(t)
+	port := startRoutingProxy(t, config.FenceStrict, nil, nil)
+
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeExec, pgx.QueryExecModeDescribeExec} {
+		t.Run(mode.String(), func(t *testing.T) {
+			conn := connectPgx(t, port, mode)
+			for i := 0; i < 5; i++ {
+				if !inRecovery(t, conn) {
+					t.Fatalf("read %d was served by the primary, want a replica", i)
+				}
+			}
+		})
+	}
+}
+
+func TestExtended_WritesLandOnPrimary(t *testing.T) {
+	compose := requireCluster(t)
+	execOn(t, compose, "primary", "CREATE TABLE IF NOT EXISTS ext_write (id int PRIMARY KEY, v text)")
+	port := startRoutingProxy(t, config.FenceStrict, nil, nil)
+	conn := connectPgx(t, port, pgx.QueryExecModeExec)
+	ctx := context.Background()
+
+	// A replica would refuse this as read-only.
+	tag, err := conn.Exec(ctx,
+		"INSERT INTO ext_write (id, v) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", 1, "x")
+	if err != nil {
+		t.Fatalf("write through the proxy: %v", err)
+	}
+	if tag.RowsAffected() != 1 {
+		t.Errorf("rows affected = %d, want 1", tag.RowsAffected())
+	}
+	if got := execOn(t, compose, "primary", "SELECT v FROM ext_write WHERE id = 1"); got != "x" {
+		t.Errorf("primary has v = %q, want x", got)
+	}
+
+	// An explicit transaction runs on the primary from BEGIN to COMMIT.
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replica bool
+	if err := tx.QueryRow(ctx, "SELECT pg_is_in_recovery() AND $1::bool", true).Scan(&replica); err != nil {
+		t.Fatal(err)
+	}
+	if replica {
+		t.Error("a read inside a transaction was served by a replica")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestExtended_StrictNeverStale is the fencing acceptance test with pgx's
+// extended protocol in place of psql's simple queries: with replication
+// paused, a write and then a read on the same session must never see the old
+// value under strict fencing.
+func TestExtended_StrictNeverStale(t *testing.T) {
+	compose := requireCluster(t)
+	resumeReplication(t, compose)
+
+	execOn(t, compose, "primary", "CREATE TABLE IF NOT EXISTS ext_fence (id int PRIMARY KEY, v text)")
+	execOn(t, compose, "primary", "INSERT INTO ext_fence VALUES (1, 'old') ON CONFLICT (id) DO UPDATE SET v = 'old'")
+	waitFor(t, func() bool {
+		for _, r := range []string{"replica1", "replica2"} {
+			if v, err := runPsqlOn(compose, r, "SELECT v FROM ext_fence WHERE id = 1"); err != nil || v != "old" {
+				return false
+			}
+		}
+		return true
+	})
+	pauseReplication(t, compose)
+	defer resumeReplication(t, compose)
+
+	ctx := context.Background()
+	strict := connectPgx(t, startRoutingProxy(t, config.FenceStrict, nil, nil), pgx.QueryExecModeExec)
+	for i := 0; i < 5; i++ {
+		want := fmt.Sprintf("new-%d", i)
+		if _, err := strict.Exec(ctx, "UPDATE ext_fence SET v = $1 WHERE id = $2", want, 1); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		var got string
+		if err := strict.QueryRow(ctx, "SELECT v FROM ext_fence WHERE id = $1", 1).Scan(&got); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if got != want {
+			t.Fatalf("strict fencing served a STALE read: got %q, want %q", got, want)
+		}
+	}
+
+	// Relaxed reads go to a frozen replica and see the seed value.
+	relaxed := connectPgx(t, startRoutingProxy(t, config.FenceRelaxed, nil, nil), pgx.QueryExecModeExec)
+	var got string
+	if err := relaxed.QueryRow(ctx, "SELECT v FROM ext_fence WHERE id = $1", 1).Scan(&got); err != nil {
+		t.Fatalf("relaxed read: %v", err)
+	}
+	t.Logf("relaxed read = %q from a frozen replica (strict fencing prevents this)", got)
+}
+
+func TestExtended_PipelinedBatchInOrder(t *testing.T) {
+	compose := requireCluster(t)
+	resumeReplication(t, compose)
+	execOn(t, compose, "primary", "CREATE TABLE IF NOT EXISTS ext_batch (id int PRIMARY KEY, v int)")
+	execOn(t, compose, "primary", "TRUNCATE ext_batch")
+	port := startRoutingProxy(t, config.FenceStrict, router.NewRoundRobin(), nil)
+	conn := connectPgx(t, port, pgx.QueryExecModeExec)
+	ctx := context.Background()
+
+	// pgx.Batch: every query in one round trip, one Sync at the end.
+	b := &pgx.Batch{}
+	for i := 1; i <= 5; i++ {
+		b.Queue("INSERT INTO ext_batch (id, v) VALUES ($1, $2)", i, i*10)
+		b.Queue("SELECT v FROM ext_batch WHERE id = $1", i)
+	}
+	br := conn.SendBatch(ctx, b)
+	for i := 1; i <= 5; i++ {
+		if _, err := br.Exec(); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+		var v int
+		if err := br.QueryRow().Scan(&v); err != nil {
+			t.Fatalf("select %d: %v", i, err)
+		}
+		if v != i*10 {
+			t.Fatalf("select %d = %d, want %d (results out of order?)", i, v, i*10)
+		}
+	}
+	if err := br.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// pgconn's pipeline: several Syncs sent before any reply is read. The
+	// proxy can't split them across backends without breaking reply order.
+	p := conn.PgConn().StartPipeline(ctx)
+	for i := 1; i <= 5; i++ {
+		p.SendQueryParams("SELECT v FROM ext_batch WHERE id = $1", [][]byte{[]byte(fmt.Sprint(i))}, nil, nil, nil)
+		if err := p.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 5; i++ {
+		res, err := p.GetResults()
+		if err != nil {
+			t.Fatalf("pipeline result %d: %v", i, err)
+		}
+		got := readPipelineValue(t, res)
+		if want := fmt.Sprint(i * 10); got != want {
+			t.Fatalf("pipeline result %d = %q, want %q", i, got, want)
+		}
+		if _, err := p.GetResults(); err != nil { // the Sync
+			t.Fatalf("pipeline sync %d: %v", i, err)
+		}
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtended_NamedStatementsStillWork(t *testing.T) {
+	compose := requireCluster(t)
+	resumeReplication(t, compose)
+	execOn(t, compose, "primary", "CREATE TABLE IF NOT EXISTS ext_named (id int PRIMARY KEY, v text)")
+	port := startRoutingProxy(t, config.FenceStrict, nil, nil)
+	conn := connectPgx(t, port, pgx.QueryExecModeCacheStatement)
+	ctx := context.Background()
+
+	// pgx prepares a named statement for each new SQL string and reuses it,
+	// so the session takes the pinning fallback to the primary.
+	for i := 0; i < 3; i++ {
+		if _, err := conn.Exec(ctx,
+			"INSERT INTO ext_named (id, v) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", i, fmt.Sprint(i)); err != nil {
+			t.Fatalf("named insert %d: %v", i, err)
+		}
+		var v string
+		if err := conn.QueryRow(ctx, "SELECT v FROM ext_named WHERE id = $1", i).Scan(&v); err != nil {
+			t.Fatalf("named select %d: %v", i, err)
+		}
+		if v != fmt.Sprint(i) {
+			t.Errorf("select %d = %q", i, v)
+		}
+	}
+	if inRecovery(t, conn) {
+		t.Error("a session using named statements was served by a replica; it should be pinned to the primary")
+	}
+}
+
+// readPipelineValue reads the single value a pipelined query returned.
+func readPipelineValue(t *testing.T, res any) string {
+	t.Helper()
+	rr, ok := res.(*pgconn.ResultReader)
+	if !ok {
+		t.Fatalf("pipeline result is %T, want a query result", res)
+	}
+	r := rr.Read()
+	if r.Err != nil {
+		t.Fatalf("pipeline query: %v", r.Err)
+	}
+	if len(r.Rows) != 1 || len(r.Rows[0]) != 1 {
+		t.Fatalf("pipeline query returned %d rows", len(r.Rows))
+	}
+	return string(r.Rows[0][0])
+}
+
+func TestExtended_TransactionModeMultiplexes(t *testing.T) {
+	requireCluster(t)
+	// Two backend connections for four clients. If the extended protocol
+	// still pinned sessions, the third client couldn't even finish startup.
+	port := startProxy(t, config.ModeTransaction, 2)
+	ctx := context.Background()
+
+	var conns []*pgx.Conn
+	for i := 0; i < 4; i++ {
+		c := connectPgx(t, port, pgx.QueryExecModeExec)
+		var n int
+		if err := c.QueryRow(ctx, "SELECT $1::int", i).Scan(&n); err != nil || n != i {
+			t.Fatalf("client %d: n=%d err=%v", i, n, err)
+		}
+		conns = append(conns, c)
+	}
+	for round := 0; round < 3; round++ {
+		for i, c := range conns {
+			var n int
+			if err := c.QueryRow(ctx, "SELECT $1::int + $2::int", i, round).Scan(&n); err != nil || n != i+round {
+				t.Fatalf("client %d round %d: n=%d err=%v", i, round, n, err)
+			}
+		}
+	}
+}
