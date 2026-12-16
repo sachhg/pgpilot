@@ -119,7 +119,7 @@ func (s *session) serve(ctx context.Context) error {
 	// Session mode: hold the backend for the whole session.
 	clean := false
 	defer func() { s.finishBackend(user, database, be, clean) }()
-	clean = s.relayPooled(ctx, be)
+	clean = s.relayPooled(ctx, be, false)
 	return nil
 }
 
@@ -179,7 +179,7 @@ func (s *session) serveTransaction(ctx context.Context, user, database string, i
 				held = nil
 				return nil
 			}
-			ok := s.relayPooled(ctx, held)
+			ok := s.relayPooled(ctx, held, false)
 			s.finishBackend(user, database, held, ok)
 			held = nil
 			return nil
@@ -289,10 +289,33 @@ func (s *session) completeStartup(be *pgproto3.Backend, conn *backend.Conn) erro
 // relayPooled relays messages between the client and the backend until the
 // client disconnects, and reports whether the backend is clean enough to reuse.
 // The client's Terminate is intercepted, not forwarded, so the backend survives
-// for the next client.
-func (s *session) relayPooled(ctx context.Context, be *backend.Conn) (clean bool) {
+// for the next client. With swallowParse the first reply is dropped if it's a
+// ParseComplete, because it answers a Parse pgpilot replayed.
+func (s *session) relayPooled(ctx context.Context, be *backend.Conn, swallowParse bool) (clean bool) {
 	backendConn := be.NetConn()
 
+	// beDone only signals that the backend relay has returned. Its error is not
+	// needed: if the backend ends on its own the connection is unusable whatever
+	// the cause, and otherwise we ended it ourselves with a read deadline.
+	beDone := make(chan struct{})
+	go func() {
+		defer close(beDone)
+		if swallowParse {
+			if err := dropParseComplete(s.client, backendConn); err != nil {
+				_ = s.client.Close()
+				return
+			}
+		}
+		_ = protocol.Relay(s.client, backendConn, s.trackBackend)
+		_ = s.client.Close() // unblock the frontend relay if the backend ends first
+	}()
+	return s.relayClient(ctx, backendConn, beDone)
+}
+
+// relayClient forwards the client to the backend until the client terminates,
+// while another goroutine relays the backend to the client and closes beDone
+// when it returns. It reports whether the backend is clean enough to reuse.
+func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}) (clean bool) {
 	// On server shutdown, close the client and interrupt the backend read so
 	// both relay directions unwind; on normal completion the watcher does
 	// nothing.
@@ -313,16 +336,6 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn) (clean bool
 		watcher.Wait()
 	}()
 
-	// beDone only signals that the backend relay has returned. Its error is not
-	// needed: if the backend ends on its own the connection is unusable whatever
-	// the cause, and otherwise we ended it ourselves with a read deadline.
-	beDone := make(chan struct{})
-	go func() {
-		defer close(beDone)
-		_ = protocol.Relay(s.client, backendConn, s.trackBackend)
-		_ = s.client.Close() // unblock the frontend relay if the backend ends first
-	}()
-
 	terminated, feErr := relayFrontend(backendConn, s.in)
 
 	select {
@@ -337,6 +350,36 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn) (clean bool
 	}
 
 	return terminated && feErr == nil && ctx.Err() == nil
+}
+
+// dropParseComplete relays backend messages from src to dst up to the first
+// reply, and drops that reply if it's a ParseComplete. Async messages (notices,
+// parameter changes, notifications) pass through.
+func dropParseComplete(dst io.Writer, src io.Reader) error {
+	var header [5]byte
+	for {
+		if _, err := io.ReadFull(src, header[:]); err != nil {
+			return err
+		}
+		length := binary.BigEndian.Uint32(header[1:5])
+		if length < 4 {
+			return fmt.Errorf("proxy: backend message length %d below minimum", length)
+		}
+		bodyLen := int64(length - 4)
+		if header[0] == protocol.MsgParseComplete {
+			_, err := io.CopyN(io.Discard, src, bodyLen)
+			return err
+		}
+		if _, err := dst.Write(header[:]); err != nil {
+			return err
+		}
+		if _, err := io.CopyN(dst, src, bodyLen); err != nil {
+			return err
+		}
+		if !isAsyncMessage(header[0]) {
+			return nil
+		}
+	}
 }
 
 // finishBackend returns the backend to its pool when the session ended cleanly,

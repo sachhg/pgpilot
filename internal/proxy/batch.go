@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
+	"github.com/sachhg/pgpilot/internal/classify"
 	"github.com/sachhg/pgpilot/internal/protocol"
 )
 
@@ -29,8 +30,10 @@ type batch struct {
 	flush bool // hit a Flush before any Sync: the client wants output now
 
 	sqls      []string // SQL of each unnamed Parse, in order
-	lastParse []byte   // the last unnamed Parse message, kept for replay
-	closed    bool     // closes the unnamed statement after its last Parse
+	classes   []classify.Class
+	breaks    []bool // whether each Parse's statement leaves session state
+	lastParse []byte // the last unnamed Parse message, kept for replay
+	closed    bool   // closes the unnamed statement after its last Parse
 
 	// usesPrior is set when the batch binds or describes the unnamed statement
 	// before parsing one, so it relies on a Parse from an earlier batch.

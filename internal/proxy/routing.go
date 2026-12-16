@@ -26,6 +26,25 @@ type routeState struct {
 	wroteThisTx bool
 	// fence is the WAL position a read must not land behind.
 	fence uint64
+
+	// unnamed is the session's unnamed prepared statement, nil when it has
+	// none.
+	unnamed *unnamedStmt
+}
+
+// unnamedStmt is the unnamed prepared statement as the client last parsed it.
+// Pooled backends don't keep it: a connection that goes back to the pool is
+// pinged with a simple query on its next acquire, and a simple query drops the
+// unnamed statement. So routing keeps the Parse and replays it in front of any
+// batch that uses the statement on a backend that doesn't have it.
+type unnamedStmt struct {
+	parse  []byte // the client's Parse message, replayed as is
+	sql    string
+	class  classify.Class
+	breaks bool
+	// on is the connection that has the statement right now, nil once that
+	// connection goes back to the pool.
+	on *backend.Conn
 }
 
 // release returns the held backend to its pool between transactions. A
@@ -33,20 +52,64 @@ type routeState struct {
 // it needs no reset.
 func (st *routeState) release(s *session) {
 	s.manager.ReleaseAt(st.user, st.database, st.heldAddr, st.held)
-	st.held = nil
+	st.drop()
 }
 
 // discard closes the held backend after a failure.
 func (st *routeState) discard(s *session) {
 	s.manager.DiscardAt(st.user, st.database, st.heldAddr, st.held)
+	st.drop()
+}
+
+// drop forgets the held backend once it's been released, discarded or handed
+// off.
+func (st *routeState) drop() {
+	if st.unnamed != nil && st.unnamed.on == st.held {
+		st.unnamed.on = nil
+	}
 	st.held = nil
 }
 
-// work is one routed request: a simple query, for now.
+// replay returns the bytes to send for b. If b uses the unnamed statement from
+// an earlier batch and the backend it's about to run on doesn't have it (any
+// freshly acquired one, or a held one it was never parsed on), the client's
+// Parse goes in front, and swallow tells the relay to drop its ParseComplete.
+func (st *routeState) replay(b *batch) (payload []byte, swallow bool) {
+	u := st.unnamed
+	if !b.usesPrior || u == nil || (st.held != nil && u.on == st.held) {
+		return b.raw, false
+	}
+	payload = make([]byte, 0, len(u.parse)+len(b.raw))
+	payload = append(append(payload, u.parse...), b.raw...)
+	return payload, true
+}
+
+// noteUnnamed updates the unnamed statement once b has run without the session
+// pinning.
+func (st *routeState) noteUnnamed(b *batch) {
+	switch {
+	case b.lastParse != nil:
+		last := len(b.sqls) - 1
+		st.unnamed = &unnamedStmt{
+			parse: b.lastParse, sql: b.sqls[last],
+			class: b.classes[last], breaks: b.breaks[last],
+			on: st.held,
+		}
+	case b.closed:
+		st.unnamed = nil
+	case b.usesPrior && st.unnamed != nil:
+		st.unnamed.on = st.held // replayed onto it, or it was already there
+	}
+}
+
+// work is one routed request: a simple query or an extended-protocol batch.
 type work struct {
 	payload []byte         // bytes to send the backend
 	class   classify.Class // where it may run
 	sql     string         // what the routing policy fingerprints
+	replies int            // ReadyForQuery messages the reply ends with
+	// swallowParse drops the ParseComplete of a replayed Parse.
+	swallowParse bool
 	// breaks is set when the request leaves session state behind, so the
 	// session pins to its backend once it's done.
 	breaks bool
@@ -55,14 +118,19 @@ type work struct {
 	writes bool
 }
 
-// serveRouting relays in routing mode: each simple query outside a transaction
-// is classified and sent to the primary (writes) or an eligible replica (reads),
-// while an explicit transaction is pinned to one backend. After a write commits
-// on the primary, the session's LSN fence advances, and a subsequent read only
-// goes to a replica that has replayed at or past that fence. A query that leaves
-// session state (a session GUC, a temp table, a prepared statement, LISTEN) or
-// the extended query protocol pins the session to its backend for the rest of
-// its life.
+// serveRouting relays in routing mode. Outside a transaction, each simple query
+// and each extended-protocol batch is classified and sent to the primary
+// (writes) or an eligible replica (reads), while an explicit transaction stays
+// on one backend until it ends. After a write commits on the primary, the
+// session's LSN fence advances, and a later read only goes to a replica that
+// has replayed at or past it.
+//
+// An extended-protocol batch is everything up to and including Sync, routed as
+// a unit by the statements its unnamed Parse messages carry. A batch that names
+// a prepared statement or portal, or uses something else routing can't follow,
+// pins the session to the primary as before. So does a statement that leaves
+// session state behind (a session GUC, a temp table, a prepared statement,
+// LISTEN).
 func (s *session) serveRouting(ctx context.Context, user, database string) error {
 	st := &routeState{user: user, database: database}
 
@@ -94,27 +162,114 @@ func (s *session) serveRouting(ctx context.Context, user, database string) error
 			return nil
 		}
 
-		if msgType != protocol.MsgQuery {
-			return s.pinExtended(ctx, st, full)
+		if msgType == protocol.MsgQuery {
+			// The server drops the unnamed statement on every simple query.
+			st.unnamed = nil
+			sql := queryString(full)
+			class, breaks := classifySQL(sql)
+			w := work{payload: full, class: class, sql: sql, replies: 1, breaks: breaks, writes: class == classify.Write}
+			if done, err := s.dispatch(ctx, st, w); done {
+				return err
+			}
+			continue
 		}
 
-		sql := queryString(full)
-		class := classify.Classify(sql)
-		breaks := false
-		if class == classify.Write {
-			_, breaks = detect.BreaksTxPooling(sql)
+		b, err := readBatch(s.in, msgType, full)
+		if err != nil {
+			return nil // client gone, or it terminated mid-batch
 		}
-		w := work{payload: full, class: class, sql: sql, breaks: breaks, writes: class == classify.Write}
-		if done, err := s.dispatch(ctx, st, w); done {
+		if b.unroutable != "" {
+			return s.pinExtended(ctx, st, b)
+		}
+		if b.flush {
+			b.unroutable = "Flush before Sync"
+			return s.pinExtended(ctx, st, b)
+		}
+		takePipelined(s.in, b)
+		if done, err := s.dispatch(ctx, st, s.batchWork(st, b)); done {
 			return err
 		}
+		st.noteUnnamed(b)
 	}
 }
 
-// pinExtended pins the session to the primary, or to the backend an open
-// transaction already holds, and hands off to the continuous relay for the
-// rest of its life.
-func (s *session) pinExtended(ctx context.Context, st *routeState, pending []byte) error {
+// classifySQL returns where a statement may run and whether it leaves session
+// state behind. Only writes can do the latter, so reads skip that parse.
+func classifySQL(sql string) (classify.Class, bool) {
+	class := classify.Classify(sql)
+	if class != classify.Write {
+		return class, false
+	}
+	_, breaks := detect.BreaksTxPooling(sql)
+	return class, breaks
+}
+
+// classifyBatch classifies b as a whole, filling in b.classes and b.breaks for
+// any Parse not classified yet. The batch is a write if anything in it is: a
+// write Parse, a Bind of an earlier unnamed statement that was a write, or a
+// reference routing can't resolve (the unnamed statement or portal from before
+// the batch, when it doesn't know one).
+func (st *routeState) classifyBatch(b *batch) (class classify.Class, breaks bool) {
+	for i := len(b.classes); i < len(b.sqls); i++ {
+		c, br := classifySQL(b.sqls[i])
+		b.classes = append(b.classes, c)
+		b.breaks = append(b.breaks, br)
+	}
+	class = classify.Read
+	for i := range b.classes {
+		if b.classes[i] == classify.Write {
+			class = classify.Write
+		}
+		breaks = breaks || b.breaks[i]
+	}
+	if b.usesPrior {
+		if u := st.unnamed; u != nil {
+			if u.class == classify.Write {
+				class = classify.Write
+			}
+			breaks = breaks || u.breaks
+		} else {
+			class = classify.Write
+		}
+	}
+	if b.usesPortal {
+		class = classify.Write
+	}
+	return class, breaks
+}
+
+// batchWork turns a routable batch into a request.
+func (s *session) batchWork(st *routeState, b *batch) work {
+	class, breaks := st.classifyBatch(b)
+	payload, swallow := st.replay(b)
+	sql := ""
+	switch {
+	case len(b.sqls) > 0:
+		sql = b.sqls[0]
+	case st.unnamed != nil:
+		sql = st.unnamed.sql
+	}
+	return work{
+		payload:      payload,
+		class:        class,
+		sql:          sql,
+		replies:      b.syncs,
+		swallowParse: swallow,
+		breaks:       breaks,
+		writes:       class == classify.Write && b.executes,
+	}
+}
+
+// pinExtended is the fallback for an extended-protocol batch routing can't
+// handle: one that names a prepared statement or portal, sends a FunctionCall
+// or an unexpected message, or is too big to buffer. It pins the session to the
+// primary, or to the backend an open transaction already holds, and hands off
+// to the continuous relay for the rest of the session, which is what pgpilot
+// did with every extended-protocol session before batches were routed.
+//
+// Named statements land here only until they're tracked per session; keep
+// this the one place they're handled so that work can replace it.
+func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) error {
 	if st.held == nil {
 		conn, err := s.manager.AcquireAt(ctx, st.user, st.database, s.cfg.Primary)
 		if err != nil {
@@ -122,14 +277,16 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, pending []byt
 		}
 		st.held, st.heldAddr = conn, s.cfg.Primary
 	}
-	s.metrics.RoutingDecision(metrics.TargetPrimary, metrics.ReasonExtended)
-	if _, err := st.held.NetConn().Write(pending); err != nil {
+	s.metrics.RoutingDecision(targetLabel(st.heldAddr, s.cfg.Primary), metrics.ReasonExtended)
+	s.log.Debug("pinning session to its backend", "reason", b.unroutable, "backend", st.heldAddr)
+	payload, swallow := st.replay(b)
+	if _, err := st.held.NetConn().Write(payload); err != nil {
 		st.discard(s)
 		return nil
 	}
-	clean := s.relayPooled(ctx, st.held)
+	clean := s.relayPooled(ctx, st.held, swallow)
 	s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
-	st.held = nil
+	st.drop()
 	return nil
 }
 
@@ -187,7 +344,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 			return true, nil
 		}
 	}
-	status, err := relayResponse(s.client, st.held.NetConn())
+	status, _, err := relayResponses(s.client, st.held.NetConn(), w.replies, w.swallowParse)
 	elapsed := time.Since(start)
 	if routedAddr != "" {
 		// The read has run to ReadyForQuery; release it whatever the outcome.
@@ -206,9 +363,9 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 func (s *session) settle(ctx context.Context, st *routeState, status protocol.TxStatus, breaks bool) (done bool) {
 	if breaks {
 		s.log.Debug("pinning session to its backend", "backend", st.heldAddr)
-		clean := s.relayPooled(ctx, st.held)
+		clean := s.relayPooled(ctx, st.held, false)
 		s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
-		st.held = nil
+		st.drop()
 		return true
 	}
 	if status != protocol.StatusIdle {
