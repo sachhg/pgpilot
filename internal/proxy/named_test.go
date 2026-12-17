@@ -1005,13 +1005,24 @@ func TestNamed_StaleStandInIsForgottenEverywhere(t *testing.T) {
 	}
 	// The retry works wherever it lands: on the connection that reported the
 	// stale copy, and on the other one, which still has its own.
+	resets := func() int {
+		primary.mu.Lock()
+		defer primary.mu.Unlock()
+		return primary.resets
+	}
+	// Every request that ends outside a transaction gets a reset as its
+	// connection goes back to the pool, just after the reply.
+	released := 4 // a's and b's prepares, a's COMMIT, fresh's prepare
 	for i := 0; i < 2; i++ {
+		waitUntil(t, func() bool { return resets() == released })
 		if i == 1 {
-			// a holds the connection fresh just used, so fresh gets the other.
+			// a takes the connection fresh just used (the pool hands out the
+			// last one back), so fresh gets the other.
 			if r := a.exec("BEGIN"); r.err != nil {
 				t.Fatal(r.err)
 			}
 		}
+		released++
 		name := "q" // the same name first: before the fix that got 42P05 for good
 		if i > 0 {
 			name = fmt.Sprintf("q%d", i)
@@ -1087,6 +1098,16 @@ func TestNamed_OpaqueStatementsResetTheConnection(t *testing.T) {
 		}
 		if got := resets() > before; got != tc.reset {
 			t.Errorf("%q: reset = %v, want %v", tc.sql, got, tc.reset)
+		}
+	}
+}
+
+// waitUntil polls cond for up to two seconds.
+func waitUntil(t *testing.T, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting")
 		}
 	}
 }
