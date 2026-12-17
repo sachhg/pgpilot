@@ -185,6 +185,12 @@ func TestDial_BytesAfterSAreRefused(t *testing.T) {
 	injected := []byte{'R', 0, 0, 0, 8, 0, 0, 0, 0}
 	early := pgtest.Start(t, pgtest.Options{TLS: serverTLS(t, f.leaf), Extra: injected, Password: testPassword})
 	late := pgtest.Start(t, pgtest.Options{TLS: serverTLS(t, f.leaf), LateExtra: injected, Password: testPassword})
+	// The same server without the late bytes works, so a failure below is
+	// down to them.
+	if _, err := dial(t, newTestDialer(t, f.settings(tlsconf.ModeVerifyFull), nil),
+		pgtest.Start(t, pgtest.Options{TLS: serverTLS(t, f.leaf), Password: testPassword}).Addr()); err != nil {
+		t.Fatalf("control dial: %v", err)
+	}
 	for _, mode := range allModes[1:] {
 		t.Run(mode, func(t *testing.T) {
 			obs := &countingObserver{}
@@ -192,9 +198,10 @@ func TestDial_BytesAfterSAreRefused(t *testing.T) {
 			_, err := dial(t, d, early.Addr())
 			wantErr(t, err, "CVE-2021-23222")
 			// Bytes that land after the one-byte read go to the handshake,
-			// which turns them down.
+			// which turns them down, even though the server then goes on to
+			// a real handshake.
 			_, err = dial(t, d, late.Addr())
-			wantErr(t, err, "TLS handshake")
+			wantErr(t, err, "first record does not look like a TLS handshake")
 			if _, failures := obs.snapshot(); failures != 2 {
 				t.Fatalf("observer saw %d failures, want 2", failures)
 			}
@@ -466,7 +473,7 @@ func TestConn_CloseDoesNotWaitOnAStuckBackend(t *testing.T) {
 	_ = tcp.SetWriteDeadline(time.Time{})
 	start := time.Now()
 	_ = conn.Close()
-	if took := time.Since(start); took > 2*time.Second {
+	if took := time.Since(start); took > 500*time.Millisecond {
 		t.Fatalf("Close took %v", took)
 	}
 }

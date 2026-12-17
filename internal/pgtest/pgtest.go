@@ -35,7 +35,8 @@ type Options struct {
 	// someone in the middle would.
 	Extra []byte
 	// LateExtra is written a moment after SSLAnswer, once the client has had
-	// time to start its handshake.
+	// time to start its handshake. The server then runs the handshake as
+	// usual.
 	LateExtra []byte
 	// TLS is the server config for connections that get 'S'.
 	TLS *tls.Config
@@ -176,9 +177,13 @@ func (s *Server) serve(raw net.Conn) error {
 			return err
 		}
 		if len(s.opts.LateExtra) > 0 {
+			// Wait for the client's ClientHello, so the bytes land after
+			// its one-byte read, then carry on with a real handshake. If the
+			// client fails, it's the bytes that did it.
 			time.Sleep(50 * time.Millisecond)
-			_, err := conn.Write(s.opts.LateExtra)
-			return err
+			if _, err := conn.Write(s.opts.LateExtra); err != nil {
+				return err
+			}
 		}
 		if s.opts.SSLAnswer != 'S' {
 			if s.opts.SSLAnswer == 'N' {
