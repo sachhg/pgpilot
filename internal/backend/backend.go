@@ -1,6 +1,7 @@
 // Package backend opens and authenticates pgpilot's own connections to a
-// PostgreSQL backend using SCRAM-SHA-256, leaving them ready to relay client
-// traffic. The connections are what the pool manages.
+// PostgreSQL backend, over TLS when backend_tls asks for it and with
+// SCRAM-SHA-256, leaving them ready to relay client traffic. The connections
+// are what the pool manages. Every one of them is opened by a Dialer.
 package backend
 
 import (
@@ -18,7 +19,10 @@ import (
 // protocolVersion3 is the PostgreSQL 3.0 protocol version.
 const protocolVersion3 = 196608
 
-const scramMechanism = "SCRAM-SHA-256"
+const (
+	scramMechanism     = "SCRAM-SHA-256"
+	scramPlusMechanism = "SCRAM-SHA-256-PLUS"
+)
 
 // Conn is an authenticated backend connection, quiescent at ReadyForQuery. It
 // implements pool.Conn.
@@ -32,34 +36,14 @@ type Conn struct {
 // Close closes the underlying connection.
 func (c *Conn) Close() error { return c.raw.Close() }
 
-// NetConn returns the underlying connection for byte-level relaying. The backend
-// is quiescent at ReadyForQuery when Dial returns, so no protocol bytes are
-// buffered ahead.
+// NetConn returns the connection for byte-level relaying: the TLS connection
+// when the backend runs TLS, so reads and writes carry plain protocol bytes
+// either way. The backend is quiescent at ReadyForQuery when Dial returns, so
+// no protocol bytes are buffered ahead.
 func (c *Conn) NetConn() net.Conn { return c.raw }
 
 // Params returns the ParameterStatus values the backend reported during startup.
 func (c *Conn) Params() map[string]string { return c.params }
-
-// Dial opens a TCP connection to addr and authenticates as user/password for the
-// given database with SCRAM-SHA-256, returning once the backend reaches
-// ReadyForQuery.
-func Dial(ctx context.Context, addr, user, password, database string) (*Conn, error) {
-	var d net.Dialer
-	raw, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, fmt.Errorf("backend: dial %s: %w", addr, err)
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = raw.SetDeadline(deadline)
-	}
-	c := &Conn{raw: raw, params: make(map[string]string)}
-	if err := c.authenticate(user, password, database); err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	_ = raw.SetDeadline(time.Time{}) // clear the handshake deadline before relaying
-	return c, nil
-}
 
 func (c *Conn) authenticate(user, password, database string) error {
 	fe := pgproto3.NewFrontend(c.raw, c.raw)
@@ -80,6 +64,9 @@ func (c *Conn) authenticate(user, password, database string) error {
 		switch m := msg.(type) {
 		case *pgproto3.AuthenticationSASL:
 			if !slices.Contains(m.AuthMechanisms, scramMechanism) {
+				if slices.Contains(m.AuthMechanisms, scramPlusMechanism) {
+					return fmt.Errorf("backend: server only offers %s, which needs channel binding, and pgpilot doesn't do channel binding to backends yet; allow %s for this role", scramPlusMechanism, scramMechanism)
+				}
 				return fmt.Errorf("backend: server offered unsupported SASL mechanisms %v", m.AuthMechanisms)
 			}
 			sc, err = scram.NewClient(password)

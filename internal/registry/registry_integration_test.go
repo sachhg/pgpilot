@@ -8,11 +8,19 @@ import (
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/backend"
+	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
+// clusterDialer polls the dev cluster over TLS (backend_tls require), as
+// pgpilot does by default against a server that offers it.
 func clusterDialer() Dialer {
+	cc, err := tlsconf.BuildClientConfig(tlsconf.ClientSettings{Mode: tlsconf.ModeRequire})
+	if err != nil {
+		panic(err)
+	}
+	d := backend.NewDialer(backend.DialerConfig{TLS: tlsconf.NewClient(cc)})
 	return func(ctx context.Context, addr string) (Conn, error) {
-		conn, err := backend.Dial(ctx, addr, "pgpilot", "pgpilot", "pgpilot")
+		conn, err := d.Dial(ctx, addr, "pgpilot", "pgpilot", "pgpilot")
 		if err != nil {
 			return nil, err
 		}

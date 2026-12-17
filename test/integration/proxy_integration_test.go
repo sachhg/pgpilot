@@ -116,7 +116,7 @@ func startProxy(t *testing.T, mode string, maxSize int) int {
 		Users:   []config.User{{Name: pgUser, Password: pgPass}},
 		Pool:    config.Pool{Mode: mode},
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass},
+	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass}, backendDialer(t),
 		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 5 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 

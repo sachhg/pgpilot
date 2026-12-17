@@ -390,7 +390,7 @@ func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration, opts .
 		Users:    []config.User{{Name: fakeUser, Password: fakePassword}},
 		Fencing:  config.Fencing{Mode: mode, BoundedMs: 100},
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword},
+	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword}, backend.NewDialer(backend.DialerConfig{}),
 		backend.PoolConfig{MaxSize: 4, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 
@@ -613,7 +613,7 @@ func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
 		Users:   []config.User{{Name: fakeUser, Password: fakePassword}},
 		Pool:    config.Pool{Mode: config.ModeTransaction},
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword},
+	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword}, backend.NewDialer(backend.DialerConfig{}),
 		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 	srv, err := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})

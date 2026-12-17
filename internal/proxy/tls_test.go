@@ -110,7 +110,7 @@ func startTLSProxy(t *testing.T, tlsCfg *tls.Config, tlsMode, poolMode string, o
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword},
+	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword}, backend.NewDialer(backend.DialerConfig{}),
 		backend.PoolConfig{MaxSize: 4, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 	logs := &syncBuffer{}

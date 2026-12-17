@@ -74,37 +74,14 @@ func run(args []string) error {
 	if sc := cfg.TLS.ServerConfig(); sc != nil {
 		clientTLS = tlsconf.NewServerFromConfig(sc)
 	}
-	users := make(map[string]string, len(cfg.Users))
-	for _, u := range cfg.Users {
-		users[u.Name] = u.Password
-	}
-	mgr := backend.NewManager(cfg.Primary, users, backend.PoolConfig{
-		MaxSize:        cfg.Pool.MaxSize,
-		MaxWaiters:     cfg.Pool.MaxWaiters,
-		AcquireTimeout: cfg.Pool.AcquireTimeout.Std(),
-		IdleTimeout:    cfg.Pool.IdleTimeout.Std(),
-	})
+	m := metrics.New()
+	bs := newBackends(cfg, m, logger)
+	mgr, reg := bs.mgr, bs.reg
 	defer mgr.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The health poller uses the first configured user to reach each backend.
-	pollUser := cfg.Users[0]
-	reg := registry.New(registry.Config{
-		Interval:         cfg.Health.Interval.Std(),
-		FailureThreshold: cfg.Health.FailureThreshold,
-		BaseBackoff:      cfg.Health.BaseBackoff.Std(),
-		MaxBackoff:       cfg.Health.MaxBackoff.Std(),
-		Logger:           logger,
-		Dialer: func(dctx context.Context, addr string) (registry.Conn, error) {
-			conn, derr := backend.Dial(dctx, addr, pollUser.Name, pollUser.Password, pollUser.Name)
-			if derr != nil {
-				return nil, derr
-			}
-			return conn, nil
-		},
-	})
 	reg.Start(ctx, backendsFrom(cfg))
 
 	// Catch SIGHUP from here on so an early one doesn't kill the process. The
@@ -118,7 +95,6 @@ func run(args []string) error {
 		return err
 	}
 
-	m := metrics.New()
 	m.EnableStateCollector(stateSource{reg: reg, mgr: mgr})
 	serveObservability(ctx, cfg.Observability, m, logger)
 
@@ -138,7 +114,10 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	rl := &reloader{path: *configPath, log: logger, backends: reg, tls: clientTLS, tlsMode: cfg.TLS.Mode, proxy: srv}
+	rl := &reloader{
+		path: *configPath, log: logger, backends: reg, tls: clientTLS, tlsMode: cfg.TLS.Mode,
+		backendTLS: bs.tls, proxy: srv,
+	}
 	go rl.run(ctx, hup)
 	addr, err := srv.Listen()
 	if err != nil {
@@ -146,7 +125,7 @@ func run(args []string) error {
 	}
 	logger.Info("pgpilot listening",
 		"addr", addr.String(), "primary", cfg.Primary, "replicas", len(cfg.Replicas),
-		"tls", cfg.TLS.Mode, "version", version)
+		"tls", cfg.TLS.Mode, "backend_tls", cfg.BackendTLS.Mode, "version", version)
 
 	if err := srv.Serve(ctx); err != nil {
 		return err
@@ -154,6 +133,50 @@ func run(args []string) error {
 	reg.Wait()
 	logger.Info("pgpilot stopped")
 	return nil
+}
+
+// backendSet is everything that opens connections to Postgres: the pool
+// manager and the health poller. Both go through one Dialer, so backend_tls
+// covers pooled connections, fence queries (which run on them) and health and
+// lag polls alike, and a reload that swaps tls reaches all of them.
+type backendSet struct {
+	tls *tlsconf.Client
+	mgr *backend.Manager
+	reg *registry.Registry
+}
+
+// newBackends builds the backend dialer, pool manager and health registry
+// from cfg. obs gets the per-backend connection metrics and may be nil.
+func newBackends(cfg *config.Config, obs backend.Observer, logger *slog.Logger) *backendSet {
+	tlsClient := tlsconf.NewClient(cfg.BackendTLS.ClientConfig())
+	dialer := backend.NewDialer(backend.DialerConfig{TLS: tlsClient, Observer: obs, Logger: logger})
+	users := make(map[string]string, len(cfg.Users))
+	for _, u := range cfg.Users {
+		users[u.Name] = u.Password
+	}
+	mgr := backend.NewManager(cfg.Primary, users, dialer, backend.PoolConfig{
+		MaxSize:        cfg.Pool.MaxSize,
+		MaxWaiters:     cfg.Pool.MaxWaiters,
+		AcquireTimeout: cfg.Pool.AcquireTimeout.Std(),
+		IdleTimeout:    cfg.Pool.IdleTimeout.Std(),
+	})
+	// The health poller uses the first configured user to reach each backend.
+	pollUser := cfg.Users[0]
+	reg := registry.New(registry.Config{
+		Interval:         cfg.Health.Interval.Std(),
+		FailureThreshold: cfg.Health.FailureThreshold,
+		BaseBackoff:      cfg.Health.BaseBackoff.Std(),
+		MaxBackoff:       cfg.Health.MaxBackoff.Std(),
+		Logger:           logger,
+		Dialer: func(dctx context.Context, addr string) (registry.Conn, error) {
+			conn, derr := dialer.Dial(dctx, addr, pollUser.Name, pollUser.Password, pollUser.Name)
+			if derr != nil {
+				return nil, derr
+			}
+			return conn, nil
+		},
+	})
+	return &backendSet{tls: tlsClient, mgr: mgr, reg: reg}
 }
 
 // versionString reports the version, commit, and Go toolchain the binary was
@@ -260,10 +283,11 @@ func backendsFrom(cfg *config.Config) []registry.Backend {
 	return backends
 }
 
-// reloader re-reads the config on SIGHUP. It swaps in the new replica set
-// and reloads the client TLS certificate, key and client CA, so replicas can
-// come and go and certificates can rotate without a restart. Changing
-// tls.mode still needs one.
+// reloader re-reads the config on SIGHUP. It swaps in the new replica set,
+// reloads the client TLS certificate, key and client CA, and swaps in the new
+// backend_tls settings, so replicas can come and go and certificates can
+// rotate without a restart. Changing tls.mode still needs one; changing
+// backend_tls.mode doesn't.
 type reloader struct {
 	path     string
 	log      *slog.Logger
@@ -271,6 +295,9 @@ type reloader struct {
 	// tls is nil when pgpilot started with TLS off.
 	tls     *tlsconf.Server
 	tlsMode string
+	// backendTLS is what every backend dial reads its TLS settings from.
+	// Nil skips it.
+	backendTLS *tlsconf.Client
 	// proxy takes the new authentication_timeout. Nil skips it.
 	proxy interface{ SetAuthTimeout(time.Duration) }
 }
@@ -294,7 +321,13 @@ func (r *reloader) run(ctx context.Context, hup <-chan os.Signal) {
 // applying the rest would pair new TLS settings with the old mode (a client
 // CA put in service while the proxy still lets cleartext clients in under
 // allow, say). TLS goes first so the new cert is in service by the time the
-// replica set moves.
+// replica set moves, and the new backend_tls settings are in place before a
+// new replica is dialed.
+//
+// backend_tls, mode included, applies to the next backend connection.
+// Connections already open, pooled or held by the health poller, keep the
+// session they negotiated until they're closed. Unlike the client side, no
+// mode change leaves a hole: each connection is wholly old or wholly new.
 func (r *reloader) reload() {
 	cfg, err := config.Load(r.path)
 	if err != nil {
@@ -310,9 +343,17 @@ func (r *reloader) reload() {
 		r.tls.Swap(sc)
 		r.log.Info("tls certificate reloaded", "cert_file", cfg.TLS.CertFile)
 	}
+	if cc := cfg.BackendTLS.ClientConfig(); r.backendTLS != nil && cc != nil {
+		if old := r.backendTLS.Current(); old != nil && old.Mode() != cc.Mode() {
+			r.log.Info("backend_tls mode changed; new backend connections use it, open ones keep theirs until they close",
+				"from", old.Mode(), "to", cc.Mode())
+		}
+		r.backendTLS.Swap(cc)
+	}
 	if r.proxy != nil {
 		r.proxy.SetAuthTimeout(cfg.AuthenticationTimeout.Std())
 	}
 	r.backends.Reconfigure(backendsFrom(cfg))
-	r.log.Info("config reloaded", "replicas", len(cfg.Replicas), "authentication_timeout", cfg.AuthenticationTimeout.Std())
+	r.log.Info("config reloaded", "replicas", len(cfg.Replicas), "backend_tls", cfg.BackendTLS.Mode,
+		"authentication_timeout", cfg.AuthenticationTimeout.Std())
 }

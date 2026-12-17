@@ -57,7 +57,8 @@ func startFaultCluster(t *testing.T, mode string, policy router.Policy) faultClu
 		Users:    []config.User{{Name: pgUser, Password: pgPass}},
 		Fencing:  config.Fencing{Mode: mode, BoundedMs: 100},
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass},
+	dialer := backendDialer(t)
+	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass}, dialer,
 		backend.PoolConfig{MaxSize: 5, AcquireTimeout: 3 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 
@@ -67,7 +68,7 @@ func startFaultCluster(t *testing.T, mode string, policy router.Policy) faultClu
 		Interval: 60 * time.Second, // effectively static health during a test
 		Logger:   log,
 		Dialer: func(dctx context.Context, addr string) (registry.Conn, error) {
-			c, err := backend.Dial(dctx, addr, pgUser, pgPass, pgUser)
+			c, err := dialer.Dial(dctx, addr, pgUser, pgPass, pgUser)
 			if err != nil {
 				return nil, err
 			}

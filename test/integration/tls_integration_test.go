@@ -50,7 +50,7 @@ func startTLSProxy(t *testing.T, ca *tlstest.CA, mode string, hosts ...string) (
 	if err != nil {
 		t.Fatalf("tls: %v", err)
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass},
+	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass}, backendDialer(t),
 		backend.PoolConfig{MaxSize: 5, AcquireTimeout: 5 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 

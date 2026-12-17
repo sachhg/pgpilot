@@ -22,6 +22,7 @@ type PoolConfig struct {
 type Manager struct {
 	primary string
 	users   map[string]string // user name -> password
+	dialer  *Dialer
 	poolCfg PoolConfig
 
 	mu    sync.Mutex
@@ -36,10 +37,15 @@ type poolKey struct {
 
 // NewManager creates a Manager whose primary-only methods route to primary and
 // which authenticates with the given user passwords (keyed by user name).
-func NewManager(primary string, users map[string]string, cfg PoolConfig) *Manager {
+// Every connection it opens goes through dialer, which must not be nil.
+func NewManager(primary string, users map[string]string, dialer *Dialer, cfg PoolConfig) *Manager {
+	if dialer == nil {
+		panic("backend: NewManager needs a Dialer")
+	}
 	return &Manager{
 		primary: primary,
 		users:   users,
+		dialer:  dialer,
 		poolCfg: cfg,
 		pools:   make(map[poolKey]*pool.Pool),
 	}
@@ -166,7 +172,7 @@ func (m *Manager) poolFor(user, database, addr string) (*pool.Pool, error) {
 		AcquireTimeout: m.poolCfg.AcquireTimeout,
 		IdleTimeout:    m.poolCfg.IdleTimeout,
 		New: func(ctx context.Context) (pool.Conn, error) {
-			return Dial(ctx, addr, user, password, database)
+			return m.dialer.Dial(ctx, addr, user, password, database)
 		},
 		Ping: func(ctx context.Context, c pool.Conn) error {
 			return c.(*Conn).Ping(ctx)
