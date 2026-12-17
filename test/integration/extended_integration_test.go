@@ -214,8 +214,9 @@ func TestExtended_NamedStatementsStillWork(t *testing.T) {
 	conn := connectPgx(t, port, pgx.QueryExecModeCacheStatement)
 	ctx := context.Background()
 
-	// pgx prepares a named statement for each new SQL string and reuses it,
-	// so the session takes the pinning fallback to the primary.
+	// pgx prepares a named statement for each new SQL string and reuses it.
+	// pgpilot renames and replays them, so the writes reach the primary and
+	// the reads, once the replicas have caught up, go to a replica.
 	for i := 0; i < 3; i++ {
 		if _, err := conn.Exec(ctx,
 			"INSERT INTO ext_named (id, v) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", i, fmt.Sprint(i)); err != nil {
@@ -229,8 +230,11 @@ func TestExtended_NamedStatementsStillWork(t *testing.T) {
 			t.Errorf("select %d = %q", i, v)
 		}
 	}
-	if inRecovery(t, conn) {
-		t.Error("a session using named statements was served by a replica; it should be pinned to the primary")
+	waitFor(t, func() bool { return inRecovery(t, conn) })
+	for i := 0; i < 3; i++ {
+		if !inRecovery(t, conn) {
+			t.Errorf("named read %d was served by the primary, want a replica", i)
+		}
 	}
 }
 
@@ -399,14 +403,15 @@ func TestExtended_TransactionModeKeepsSessionState(t *testing.T) {
 // buffers. When the client then disconnects, the proxy has to let go of the
 // backend instead of staying blocked writing to it. With a pool of one, a new
 // client only gets a backend once it did, and startProxy's cleanup fails the
-// test if Serve can't shut down. That covers a Flush stream and a session
-// pinned by a named statement.
+// test if Serve can't shut down. That covers a Flush stream, one that uses a
+// named statement, and a pinned session.
 func TestExtended_SessionUnwindsWhenClientLeavesMidFlood(t *testing.T) {
 	compose := requireCluster(t)
 	for _, tc := range []struct {
 		name  string
 		named string
-	}{{"flush stream", ""}, {"pinned", "flood"}} {
+		pin   bool
+	}{{"flush stream", "", false}, {"named stream", "flood", false}, {"pinned", "flood", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			tag := "/*flood_" + strings.ReplaceAll(tc.name, " ", "_") + "*/"
 			// Docker Desktop's port forwarding can keep a backend blocked in
@@ -420,6 +425,11 @@ func TestExtended_SessionUnwindsWhenClientLeavesMidFlood(t *testing.T) {
 			pc, err := pgconn.Connect(ctx, fmt.Sprintf("host=127.0.0.1 port=%d user=%s password=%s dbname=%s sslmode=disable", port, pgUser, pgPass, pgDB))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.pin {
+				if _, err := pc.Exec(ctx, "SET application_name = 'flood'").ReadAll(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			raw := pc.Conn()
 			var buf []byte
