@@ -111,8 +111,8 @@ it for the next client.
 **Accept cleartext cancels in `require` mode.** A CancelRequest is read like
 any other startup packet, over TLS or not, and it's checked before the
 `require` rule. Turning away cleartext cancels would break cancellation for
-pgx and older libpq. (Phase 16 forwards them; until then they're read and
-ignored.)
+pgx and older libpq. (Phase 16 forwards them to the backend; see
+[ADR 0017](0017-cancel-requests.md).)
 
 That means a cleartext CancelRequest also skips mTLS: it never goes through a
 handshake, so no client cert is checked. The cancel key in BackendKeyData is
