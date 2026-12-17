@@ -49,8 +49,9 @@ type Statements struct {
 	lru   list.List // of *statement, most recently used at the front
 	next  uint64
 	// orphans are statements on the server that the cache no longer points
-	// at: a second copy of a key that was prepared twice. They go out with
-	// the next eviction.
+	// at: an older copy of a key that was prepared again, one the server
+	// reported stale, or a session's private ones. They go out with the next
+	// eviction.
 	orphans []string
 }
 
@@ -80,8 +81,20 @@ func (s *Statements) NewName() string {
 	return StatementPrefix + strconv.FormatUint(s.next, 10)
 }
 
+// NewPrivateName returns a name for a statement only one session uses, one
+// parsed inside a transaction or a pinned session. It's never added to the
+// cache, and the reset between transactions drops it. The p keeps it apart
+// from the shared names.
+func (s *Statements) NewPrivateName() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next++
+	return StatementPrefix + "p" + strconv.FormatUint(s.next, 10)
+}
+
 // Add records that the server now has statement k under name. If it already
-// had k under another name, the new copy becomes an orphan, to be closed.
+// had k under another name, the newer one wins and the older becomes an
+// orphan, to be closed.
 func (s *Statements) Add(k StatementKey, name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -89,13 +102,35 @@ func (s *Statements) Add(k StatementKey, name string) {
 		s.byKey = make(map[StatementKey]*list.Element)
 	}
 	if e, ok := s.byKey[k]; ok {
-		if e.Value.(*statement).name != name {
-			s.orphans = append(s.orphans, name)
+		st := e.Value.(*statement)
+		if st.name != name {
+			s.orphans = append(s.orphans, st.name)
+			st.name = name
 		}
 		s.lru.MoveToFront(e)
 		return
 	}
 	s.byKey[k] = s.lru.PushFront(&statement{key: k, name: name})
+}
+
+// Drop forgets statement k if the cache has it as name, and closes name with
+// the next eviction either way. It's for a statement the server says is gone
+// or no longer matches what it was parsed against.
+func (s *Statements) Drop(k StatementKey, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.byKey[k]; ok && e.Value.(*statement).name == name {
+		s.lru.Remove(e)
+		delete(s.byKey, k)
+	}
+	s.orphans = append(s.orphans, name)
+}
+
+// Orphan closes names with the next eviction. They aren't in the cache.
+func (s *Statements) Orphan(names ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.orphans = append(s.orphans, names...)
 }
 
 // Evict removes least recently used statements until no more than max are

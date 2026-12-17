@@ -59,19 +59,46 @@ func TestStatements_EvictsLeastRecentlyUsed(t *testing.T) {
 	}
 }
 
-func TestStatements_SecondCopyIsAnOrphan(t *testing.T) {
+func TestStatements_NewerCopyWins(t *testing.T) {
 	var s Statements
 	k := KeyFor("SELECT 1", nil)
 	first, second := s.NewName(), s.NewName()
 	s.Add(k, first)
 	s.Add(k, second)
-	if name, _ := s.Lookup(k); name != first {
-		t.Errorf("lookup = %q, want the first copy %q", name, first)
+	if name, _ := s.Lookup(k); name != second {
+		t.Errorf("lookup = %q, want the newer copy %q", name, second)
 	}
-	if got := s.Evict(10, nil); !slices.Equal(got, []string{second}) {
-		t.Errorf("evict = %q, want only the orphan %q", got, second)
+	if got := s.Evict(10, nil); !slices.Equal(got, []string{first}) {
+		t.Errorf("evict = %q, want only the orphan %q", got, first)
 	}
 	if s.Len() != 1 {
 		t.Errorf("len = %d, want 1", s.Len())
+	}
+}
+
+func TestStatements_DropForgetsAndCloses(t *testing.T) {
+	var s Statements
+	k := KeyFor("SELECT 1", nil)
+	name := s.NewName()
+	s.Add(k, name)
+	s.Drop(k, "pgpilot_999") // not what the cache has: k stays
+	if _, ok := s.Lookup(k); !ok {
+		t.Fatal("dropping another name forgot k")
+	}
+	s.Drop(k, name)
+	if _, ok := s.Lookup(k); ok {
+		t.Error("k is still cached after Drop")
+	}
+	s.Orphan("pgpilot_p5")
+	if got := s.Evict(10, nil); !slices.Equal(got, []string{"pgpilot_999", name, "pgpilot_p5"}) {
+		t.Errorf("evict = %q", got)
+	}
+}
+
+func TestStatements_PrivateNamesAreDistinct(t *testing.T) {
+	var s Statements
+	a, b := s.NewName(), s.NewPrivateName()
+	if a == b || !strings.HasPrefix(b, StatementPrefix+"p") {
+		t.Errorf("names %q and %q", a, b)
 	}
 }
