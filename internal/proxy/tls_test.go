@@ -87,6 +87,7 @@ func (b *syncBuffer) String() string {
 
 // tlsProxy is a proxy over one fake primary, with TLS set up.
 type tlsProxy struct {
+	srv     *Server
 	addr    string
 	metrics *metrics.Metrics
 	primary *fakePG
@@ -126,7 +127,7 @@ func startTLSProxy(t *testing.T, tlsCfg *tls.Config, tlsMode, poolMode string, o
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &tlsProxy{addr: addr.String(), metrics: m, primary: primary, logs: logs, cancel: cancel, done: make(chan struct{})}
+	p := &tlsProxy{srv: srv, addr: addr.String(), metrics: m, primary: primary, logs: logs, cancel: cancel, done: make(chan struct{})}
 	go func() { _ = srv.Serve(ctx); close(p.done) }()
 	t.Cleanup(func() { cancel(); <-p.done })
 	return p
@@ -785,10 +786,19 @@ func TestTLSClientConn_CloseSkipsCloseNotify(t *testing.T) {
 	}
 	close(sc.stall)
 
-	start := time.Now()
-	_ = tlsClientConn{tc}.Close()
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Fatalf("Close took %v", d)
+	// A regression would hang in Close on the stalled write, so give it a
+	// short leash and fail cleanly instead of waiting for the test timeout.
+	// Closing raw afterwards frees a stuck Close so the goroutine ends.
+	closed := make(chan struct{})
+	go func() {
+		_ = tlsClientConn{tc}.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(500 * time.Millisecond):
+		_ = sc.Close()
+		t.Fatal("Close hung on a stalled write, so it tried to send close_notify")
 	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
