@@ -62,6 +62,9 @@ spec:
             - name: tls
               mountPath: /etc/pgpilot-tls
               readOnly: true
+            - name: backend-ca
+              mountPath: /etc/pgpilot-backend-ca
+              readOnly: true
       volumes:
         - name: config
           secret:
@@ -73,4 +76,13 @@ spec:
         - name: tls
           secret:
             secretName: pgpilot-tls
+            optional: true
+        # The CA bundle pgpilot checks the database's cert against, from a
+        # ConfigMap (a CA cert isn't secret). Optional like the one above;
+        # point backend_tls.root_cert_file at
+        # /etc/pgpilot-backend-ca/ca.pem and set backend_tls.mode to
+        # verify-full once it exists. See k8s/README.md.
+        - name: backend-ca
+          configMap:
+            name: pgpilot-backend-ca
             optional: true
