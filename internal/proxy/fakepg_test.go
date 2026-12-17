@@ -44,6 +44,12 @@ type fakePG struct {
 	// failParse makes a Parse whose SQL contains it fail, like a statement
 	// whose table was dropped since it was first prepared.
 	failParse atomic.Value // string
+	// wide is the type of the last result column of any statement whose SQL
+	// says "wide", like a table column whose type can change. A statement
+	// keeps the type it was parsed with, and is refused with 0A000 once that
+	// isn't the type any more, as Postgres refuses a cached plan whose
+	// result type changed.
+	wide atomic.Uint32
 
 	mu     sync.Mutex
 	nextID int      // connection counter, for row tags
@@ -62,6 +68,7 @@ func startFakePG(t *testing.T, name string, replica bool) *fakePG {
 	}
 	f := &fakePG{name: name, replica: replica, ln: ln, conns: map[net.Conn]bool{}, state: map[string]*fakeConn{}}
 	f.failParse.Store("")
+	f.wide.Store(textOID)
 	f.wg.Add(1)
 	go func() {
 		defer f.wg.Done()
@@ -160,6 +167,8 @@ type fakeConn struct {
 	stmts    map[string]string
 	params   map[string]int // parameter types each statement declared
 	portals  map[string]string
+	types    map[string]uint32 // last column type of each statement, and of each portal
+	ptypes   map[string]uint32
 	skipping bool // after an error in an extended batch, until Sync
 }
 
@@ -172,7 +181,8 @@ func (f *fakePG) serve(c net.Conn) {
 	f.nextID++
 	id := fmt.Sprintf("%s#%d", f.name, f.nextID)
 	f.mu.Unlock()
-	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, params: map[string]int{}, portals: map[string]string{}}
+	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, params: map[string]int{}, portals: map[string]string{},
+		types: map[string]uint32{}, ptypes: map[string]uint32{}}
 	f.mu.Lock()
 	f.state[id] = fc
 	f.mu.Unlock()
@@ -289,6 +299,10 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	}
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
+		if strings.HasPrefix(m.Query, "pgpilot refuses") {
+			fc.fail("42601", `syntax error at or near "pgpilot"`, true)
+			return true
+		}
 		if _, dup := fc.stmts[m.Name]; dup && m.Name != "" {
 			fc.fail("42P05", fmt.Sprintf("prepared statement %q already exists", m.Name), true)
 			return true
@@ -306,6 +320,7 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 		fc.f.mu.Lock()
 		fc.stmts[m.Name] = m.Query
 		fc.params[m.Name] = len(m.ParameterOIDs)
+		fc.types[m.Name] = fc.f.colType(m.Query)
 		fc.f.mu.Unlock()
 		be.Send(&pgproto3.ParseComplete{})
 	case *pgproto3.Bind:
@@ -319,17 +334,28 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 				len(m.Parameters), m.PreparedStatement, want), true)
 			return true
 		}
+		if fc.stale(m.PreparedStatement) {
+			fc.fail("0A000", "cached plan must not change result type", true)
+			return true
+		}
 		fc.portals[m.DestinationPortal] = sql
+		fc.ptypes[m.DestinationPortal] = fc.types[m.PreparedStatement]
 		be.Send(&pgproto3.BindComplete{})
 	case *pgproto3.Describe:
+		typ := fc.ptypes[m.Name]
 		if m.ObjectType == 'S' {
 			if _, ok := fc.stmts[m.Name]; !ok {
 				fc.fail("26000", "prepared statement does not exist", true)
 				return true
 			}
 			be.Send(&pgproto3.ParameterDescription{})
+			if fc.stale(m.Name) {
+				fc.fail("0A000", "cached plan must not change result type", true)
+				return true
+			}
+			typ = fc.types[m.Name]
 		}
-		be.Send(fakeRowDescription())
+		be.Send(fakeRowDescriptionOf(typ))
 	case *pgproto3.Execute:
 		sql, ok := fc.portals[m.Portal]
 		if !ok {
@@ -363,12 +389,33 @@ var sharedNameRE = regexp.MustCompile(`^pgpilot_[0-9]+$`)
 
 var raiseRE = regexp.MustCompile(`ERRCODE = '([0-9A-Z]{5})', MESSAGE = '((?:[^']|'')*)'`)
 
-func fakeRowDescription() *pgproto3.RowDescription {
+func fakeRowDescription() *pgproto3.RowDescription { return fakeRowDescriptionOf(textOID) }
+
+const textOID = 25
+
+func fakeRowDescriptionOf(last uint32) *pgproto3.RowDescription {
+	if last == 0 {
+		last = textOID
+	}
 	return &pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
-		{Name: []byte("server"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
-		{Name: []byte("sql"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
-		{Name: []byte("conn"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
+		{Name: []byte("server"), DataTypeOID: textOID, DataTypeSize: -1, TypeModifier: -1},
+		{Name: []byte("sql"), DataTypeOID: textOID, DataTypeSize: -1, TypeModifier: -1},
+		{Name: []byte("conn"), DataTypeOID: last, DataTypeSize: -1, TypeModifier: -1},
 	}}
+}
+
+// colType is the type of the last result column of sql right now.
+func (f *fakePG) colType(sql string) uint32 {
+	if strings.Contains(sql, "wide") {
+		return f.wide.Load()
+	}
+	return textOID
+}
+
+// stale reports whether statement name returns another type than it did
+// when it was parsed.
+func (fc *fakeConn) stale(name string) bool {
+	return fc.types[name] != fc.f.colType(fc.stmts[name])
 }
 
 func (fc *fakeConn) fail(code, message string, extended bool) {

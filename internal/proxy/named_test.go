@@ -831,3 +831,258 @@ func TestNamed_DriftNeverRebindsAnotherSessionsStatement(t *testing.T) {
 	mustRow(t, other.execNamed("x"), "SELECT 91")
 	mustRow(t, victim.execNamed("v"), "SELECT 90")
 }
+
+// runs counts how many times f ran sql (not parses of it).
+func runs(f *fakePG, sql string) int {
+	n := 0
+	for _, s := range f.ran() {
+		if s == sql {
+			n++
+		}
+	}
+	return n
+}
+
+// lastColumnType returns the type of the last column in r's RowDescription.
+func lastColumnType(t *testing.T, r reply) uint32 {
+	t.Helper()
+	for _, m := range r.msgs {
+		if rd, ok := m.(*pgproto3.RowDescription); ok {
+			return rd.Fields[len(rd.Fields)-1].DataTypeOID
+		}
+	}
+	t.Fatal("no RowDescription")
+	return 0
+}
+
+func isStalePlan(r reply) bool {
+	return r.err != nil && r.err.Code == "0A000" && r.err.Message == "cached plan must not change result type"
+}
+
+// A client that saw a statement described decodes its rows by that
+// description. If the statement has to be replayed after its table changed,
+// the replay can't hand back rows of another type: Postgres refuses its own
+// statement with 0A000 there, and so does pgpilot, before running anything.
+func TestNamed_ReplayRefusesAChangedResultType(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("s1", "SELECT * FROM wide1")
+	mustRow(t, c.execNamed("s1"), "SELECT * FROM wide1")
+
+	primary.wide.Store(20) // the column became an int8
+	for _, name := range allStatements(primary) {
+		primary.dropStatements(name) // and the statement has to be replayed
+	}
+	if r := c.execNamed("s1"); r.err == nil || r.err.Code != "26000" {
+		t.Fatalf("after the drop: err=%v, want 26000 (see StaleStatementIsDroppedAndReplayed)", r.err)
+	}
+	before := runs(primary, "SELECT * FROM wide1")
+	r := c.execNamed("s1")
+	if !isStalePlan(r) {
+		t.Fatalf("after the type change: err=%v rows=%q, want 0A000", r.err, r.rows)
+	}
+	if runs(primary, "SELECT * FROM wide1") != before {
+		t.Error("the statement ran anyway")
+	}
+	// Again: the client's statement stays refused, as on Postgres.
+	if r := c.execNamed("s1"); !isStalePlan(r) {
+		t.Errorf("second try: err=%v, want 0A000 again", r.err)
+	}
+
+	// The client prepares it again, the way drivers do on 0A000, and gets
+	// the new type.
+	c.send(&pgproto3.Close{ObjectType: 'S', Name: "s1"}, &pgproto3.Parse{Name: "s1", Query: "SELECT * FROM wide1"},
+		&pgproto3.Describe{ObjectType: 'S', Name: "s1"}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err != nil {
+		t.Fatalf("prepare again: %v", r.err)
+	} else if typ := lastColumnType(t, r); typ != 20 {
+		t.Errorf("described type %d, want 20", typ)
+	}
+	r = c.execNamed("s1")
+	mustRow(t, r, "SELECT * FROM wide1")
+	if typ := lastColumnType(t, r); typ != 20 {
+		t.Errorf("portal type %d, want 20", typ)
+	}
+}
+
+// A shape check only happens for a client that saw the statement described,
+// and only when its statement is replayed: the usual path costs nothing.
+func TestNamed_ShapeChecksOnlyWhenNeeded(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.send(&pgproto3.Parse{Name: "s1", Query: "SELECT * FROM wide2"}, &pgproto3.Sync{}) // never described
+	if r := c.untilReady(); r.err != nil {
+		t.Fatal(r.err)
+	}
+	bindExec := func() reply {
+		c.send(&pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{})
+		return c.untilReady()
+	}
+	mustRow(t, bindExec(), "SELECT * FROM wide2")
+	primary.wide.Store(20)
+	for _, name := range allStatements(primary) {
+		primary.dropStatements(name)
+	}
+	if r := bindExec(); r.err == nil || r.err.Code != "26000" {
+		t.Fatalf("after the drop: err=%v, want 26000", r.err)
+	}
+	// Nothing to compare with, so the replay goes ahead, as a Parse of the
+	// statement would.
+	mustRow(t, bindExec(), "SELECT * FROM wide2")
+	for _, m := range c.execNamed("s1").msgs {
+		if _, ok := m.(*pgproto3.ParameterDescription); ok {
+			t.Error("a check's ParameterDescription reached the client")
+		}
+	}
+}
+
+// The unnamed statement is replayed too (Phase 14), and gets the same check.
+func TestNamed_UnnamedReplayRefusesAChangedResultType(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.send(&pgproto3.Parse{Query: "SELECT * FROM wide3"}, &pgproto3.Describe{ObjectType: 'S'}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err != nil {
+		t.Fatal(r.err)
+	}
+	fc.connect(t).servedBy("SELECT 0") // the connection loses the unnamed statement
+	primary.wide.Store(20)
+	c.send(&pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if r := c.untilReady(); !isStalePlan(r) {
+		t.Fatalf("err=%v rows=%q, want 0A000", r.err, r.rows)
+	}
+}
+
+// A shared copy someone else parsed after the change is known to return the
+// new type. A client that saw the old one is refused without a round trip.
+func TestNamed_SharedCopyOfAnotherShapeIsRefused(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	old := fc.connect(t)
+	old.prepare("s1", "SELECT * FROM wide4")
+	primary.wide.Store(20)
+	fresh := fc.connect(t)
+	if r := fresh.prepare("q", "SELECT * FROM wide4"); !isStalePlan(r) {
+		t.Fatalf("fresh client's first prepare: err=%v, want the stale copy's 0A000", r.err)
+	}
+	if r := fresh.prepare("q", "SELECT * FROM wide4"); r.err != nil {
+		t.Fatalf("fresh client's retry: %s %s", r.err.Code, r.err.Message)
+	}
+	before := runs(primary, "SELECT * FROM wide4")
+	if r := old.execNamed("s1"); !isStalePlan(r) {
+		t.Fatalf("old client: err=%v rows=%q, want 0A000", r.err, r.rows)
+	}
+	if runs(primary, "SELECT * FROM wide4") != before {
+		t.Error("the old client's statement ran")
+	}
+	mustRow(t, fresh.execNamed("q"), "SELECT * FROM wide4")
+}
+
+// Blocker from the second review: a client whose Parse was answered with a
+// stand-in for a statement that turned out stale must be able to prepare
+// again under the same name, on any connection.
+func TestNamed_StaleStandInIsForgottenEverywhere(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 2)
+	a, b := fc.connect(t), fc.connect(t)
+	a.prepare("s1", "SELECT * FROM wide5")
+	// a holds one connection while b parses on the other, so both have a copy.
+	if r := a.exec("BEGIN"); r.err != nil {
+		t.Fatal(r.err)
+	}
+	b.prepare("s1", "SELECT * FROM wide5")
+	if r := a.exec("COMMIT"); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if n := primary.parses("SELECT * FROM wide5"); n != 2 {
+		t.Fatalf("parsed %d times, want a copy on each connection", n)
+	}
+	primary.wide.Store(20)
+	fresh := fc.connect(t)
+	if r := fresh.prepare("q", "SELECT * FROM wide5"); !isStalePlan(r) {
+		t.Fatalf("first prepare: err=%v, want 0A000", r.err)
+	}
+	// The retry works wherever it lands: on the connection that reported the
+	// stale copy, and on the other one, which still has its own.
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			// a holds the connection fresh just used, so fresh gets the other.
+			if r := a.exec("BEGIN"); r.err != nil {
+				t.Fatal(r.err)
+			}
+		}
+		name := "q" // the same name first: before the fix that got 42P05 for good
+		if i > 0 {
+			name = fmt.Sprintf("q%d", i)
+		}
+		if r := fresh.prepare(name, "SELECT * FROM wide5"); r.err != nil {
+			t.Fatalf("prepare %d: %s %s", i, r.err.Code, r.err.Message)
+		}
+	}
+	if r := a.exec("COMMIT"); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if n := primary.parses("SELECT * FROM wide5"); n != 4 {
+		t.Errorf("parsed %d times, want 4: one fresh copy on each connection", n)
+	}
+}
+
+// Inside a transaction that changed how names resolve (SET LOCAL
+// search_path, say), a shared statement parsed in another context could
+// resolve to other tables: the session replays its own copy instead.
+func TestNamed_ContextChangeInATransactionIsPrivate(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("s1", "SELECT 95")
+	mustRow(t, c.execNamed("s1"), "SELECT 95")
+	for _, sql := range []string{"BEGIN", "SET LOCAL search_path = tenant"} {
+		if r := c.exec(sql); r.err != nil {
+			t.Fatal(r.err)
+		}
+	}
+	mustRow(t, c.execNamed("s1"), "SELECT 95")
+	if n := primary.parses("SELECT 95"); n != 2 {
+		t.Errorf("parsed %d times, want a private copy for the transaction", n)
+	}
+	if r := c.exec("COMMIT"); r.err != nil {
+		t.Fatal(r.err)
+	}
+	// A new transaction without the SET uses the shared copy again.
+	mustRow(t, c.execNamed("s1"), "SELECT 95")
+	if n := primary.parses("SELECT 95"); n != 2 {
+		t.Errorf("parsed %d times after the transaction, want still 2", n)
+	}
+}
+
+// Code pgpilot can't see into can PREPARE under one of its names. In
+// routing mode a connection that ran some gets its SQL-level statements
+// dropped before it goes back to the pool; anything else goes back as is.
+func TestNamed_OpaqueStatementsResetTheConnection(t *testing.T) {
+	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+	c := fc.connect(t)
+	resets := func() int {
+		fc.primary.mu.Lock()
+		defer fc.primary.mu.Unlock()
+		return fc.primary.resets
+	}
+	for _, tc := range []struct {
+		sql   string
+		reset bool
+	}{
+		{"INSERT INTO t VALUES (now(), lower('x'))", false},
+		{"DO $$BEGIN PERFORM 1; END$$", true},
+		{"CALL do_things()", true},
+		{"INSERT INTO t SELECT my_function()", true},
+		{"INSERT INTO t SELECT pg_catalog.count(*) FROM u", false},
+	} {
+		before := resets()
+		if r := c.exec(tc.sql); r.err != nil {
+			t.Fatalf("%q: %v", tc.sql, r.err)
+		}
+		// The reset runs once the reply is out, and before the session
+		// reads its next request.
+		if r := c.exec("INSERT INTO marker VALUES (1)"); r.err != nil {
+			t.Fatal(r.err)
+		}
+		if got := resets() > before; got != tc.reset {
+			t.Errorf("%q: reset = %v, want %v", tc.sql, got, tc.reset)
+		}
+	}
+}
