@@ -1066,39 +1066,21 @@ func TestNamed_ContextChangeInATransactionIsPrivate(t *testing.T) {
 	}
 }
 
-// Code pgpilot can't see into can PREPARE under one of its names. In
-// routing mode a connection that ran some gets its SQL-level statements
-// dropped before it goes back to the pool; anything else goes back as is.
-func TestNamed_OpaqueStatementsResetTheConnection(t *testing.T) {
-	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+// Code pgpilot can't see into (a trigger, a function, a DO block) can run SQL
+// PREPARE under one of its names. The pool's ping counts such statements and
+// throws the connection away rather than hand it to another session.
+func TestNamed_PingDiscardsAConnectionWithHiddenStatements(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
 	c := fc.connect(t)
-	resets := func() int {
-		fc.primary.mu.Lock()
-		defer fc.primary.mu.Unlock()
-		return fc.primary.resets
+	_, first := c.servedOn("SELECT 96")
+	if _, again := c.servedOn("SELECT 96"); again != first {
+		t.Fatalf("a clean connection was replaced: %s then %s", first, again)
 	}
-	for _, tc := range []struct {
-		sql   string
-		reset bool
-	}{
-		{"INSERT INTO t VALUES (now(), lower('x'))", false},
-		{"DO $$BEGIN PERFORM 1; END$$", true},
-		{"CALL do_things()", true},
-		{"INSERT INTO t SELECT my_function()", true},
-		{"INSERT INTO t SELECT pg_catalog.count(*) FROM u", false},
-	} {
-		before := resets()
-		if r := c.exec(tc.sql); r.err != nil {
-			t.Fatalf("%q: %v", tc.sql, r.err)
-		}
-		// The reset runs once the reply is out, and before the session
-		// reads its next request.
-		if r := c.exec("INSERT INTO marker VALUES (1)"); r.err != nil {
-			t.Fatal(r.err)
-		}
-		if got := resets() > before; got != tc.reset {
-			t.Errorf("%q: reset = %v, want %v", tc.sql, got, tc.reset)
-		}
+	primary.hidden.Store(true)
+	_, next := c.servedOn("SELECT 96")
+	primary.hidden.Store(false)
+	if next == first {
+		t.Errorf("the connection with a hidden statement was handed out again (%s)", first)
 	}
 }
 

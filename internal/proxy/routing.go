@@ -54,11 +54,6 @@ type routeState struct {
 	// change name resolution (SET LOCAL, say). Until it ends, the session
 	// uses private statements only, parsed in its own context.
 	ctxChanged bool
-	// dirty is set once the held backend ran code pgpilot can't see into (a
-	// DO block, a procedure, an unknown function), which could have prepared
-	// or deallocated statements behind its back. It's checked before the
-	// connection goes back to the pool.
-	dirty bool
 }
 
 // readFence is the fence reads are checked against: the real one, or one no
@@ -75,16 +70,6 @@ func (st *routeState) readFence() uint64 {
 // it needs no reset.
 func (st *routeState) release(s *session) {
 	st.stmts.left(st.held) // before another session can acquire it
-	if st.dirty {
-		ctx, cancel := context.WithTimeout(context.Background(), resetTimeout)
-		err := st.held.DropSQLStatements(ctx)
-		cancel()
-		if err != nil {
-			s.log.Debug("discarding backend that failed to reset its statements", "error", err)
-			st.discard(s)
-			return
-		}
-	}
 	s.manager.ReleaseAt(st.user, st.database, st.heldAddr, st.held)
 	st.drop()
 }
@@ -102,7 +87,6 @@ func (st *routeState) discard(s *session) {
 func (st *routeState) drop() {
 	st.stmts.left(st.held)
 	st.held = nil
-	st.dirty = false
 }
 
 // work is one routed request: a simple query or an extended-protocol batch.
@@ -119,8 +103,8 @@ type work struct {
 	// writes is set when the request runs a write, so its commit advances the
 	// fence.
 	writes bool
-	// setsCtx and opaque are sqlInfo's, for the request as a whole.
-	setsCtx, opaque bool
+	// setsCtx is sqlInfo's, for the request as a whole.
+	setsCtx bool
 }
 
 // serveRouting relays in routing mode. Outside a transaction, each simple query
@@ -211,7 +195,7 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 			sql := queryString(full)
 			info := analyzeSQL(sql)
 			w := work{class: info.class, sql: sql, breaks: info.breaks, writes: info.class == classify.Write,
-				setsCtx: info.setsCtx, opaque: info.opaque,
+				setsCtx: info.setsCtx,
 				build: func(conn *backend.Conn, idle bool) *rewriter {
 					rw := s.newRewriter(st, conn, false)
 					rw.query(full)
@@ -302,7 +286,6 @@ func (s *session) batchWork(st *routeState, b *batch) work {
 		sql:     sql,
 		breaks:  info.breaks,
 		setsCtx: info.setsCtx,
-		opaque:  info.opaque,
 		writes:  info.class == classify.Write && b.executes,
 		build: func(conn *backend.Conn, idle bool) *rewriter {
 			rw := s.newRewriter(st, conn, true)
@@ -428,7 +411,6 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	if !st.txPooling {
 		s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), elapsed.Seconds())
 	}
-	st.dirty = st.dirty || w.opaque
 	st.ctxChanged = st.ctxChanged || w.setsCtx
 	if err != nil {
 		st.discard(s)

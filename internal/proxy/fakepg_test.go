@@ -50,6 +50,9 @@ type fakePG struct {
 	// isn't the type any more, as Postgres refuses a cached plan whose
 	// result type changed.
 	wide atomic.Uint32
+	// hidden makes every connection report a statement made with SQL
+	// PREPARE, as if a trigger had planted one.
+	hidden atomic.Bool
 
 	mu     sync.Mutex
 	nextID int      // connection counter, for row tags
@@ -263,9 +266,19 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 		fc.f.mu.Lock()
 		delete(fc.stmts, "") // a simple query drops the unnamed statement
 		fc.f.mu.Unlock()
-		if strings.TrimSpace(m.String) == ";" || m.String == "" {
+		switch {
+		case strings.TrimSpace(m.String) == ";" || m.String == "":
 			be.Send(&pgproto3.EmptyQueryResponse{})
-		} else {
+		case strings.HasSuffix(m.String, "pg_prepared_statements WHERE from_sql"):
+			// The pool's ping: how many statements SQL PREPARE made here.
+			n := "0"
+			if fc.f.hidden.Load() {
+				n = "1"
+			}
+			be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("count"), DataTypeOID: 20}}})
+			be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte(n)}})
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		default:
 			fc.run(m.String, false)
 		}
 		be.Send(&pgproto3.ReadyForQuery{TxStatus: fc.tx})

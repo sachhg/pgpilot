@@ -168,7 +168,6 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		// can't follow now lives on this backend, so the session pins to it.
 		info := st.classifyBatch(b)
 		class, breaks := info.class, info.breaks
-		st.dirty = st.dirty || info.opaque
 		st.ctxChanged = st.ctxChanged || info.setsCtx
 		if b.unroutable != "" {
 			s.log.Debug("pinning session to its backend", "reason", b.unroutable, "backend", st.heldAddr)
