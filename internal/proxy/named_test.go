@@ -128,8 +128,9 @@ func TestNamed_WriteGoesToPrimaryAndFences(t *testing.T) {
 }
 
 func TestNamed_SharedAcrossSessions(t *testing.T) {
-	// One connection, two clients: the second client's Parse of the same SQL
-	// finds the statement already there and isn't parsed again.
+	// One connection, two clients. Each client's Parse is a real one, but
+	// after that every execution, by either client, uses the newest copy on
+	// the connection: nothing is parsed per execution.
 	fc, primary := startFakeTxProxy(t, 1)
 	a := fc.connect(t)
 	if r := a.prepare("a1", "SELECT 11"); r.err != nil {
@@ -148,8 +149,8 @@ func TestNamed_SharedAcrossSessions(t *testing.T) {
 		mustRow(t, b.execNamed("b1"), "SELECT 11")
 		mustRow(t, b.execNamed("b2"), "SELECT 12")
 	}
-	if n := primary.parses("SELECT 11"); n != 1 {
-		t.Errorf("SELECT 11 parsed %d times, want once for both sessions", n)
+	if n := primary.parses("SELECT 11"); n != 2 {
+		t.Errorf("SELECT 11 parsed %d times, want once per session", n)
 	}
 	if n := primary.parses("SELECT 12"); n != 1 {
 		t.Errorf("SELECT 12 parsed %d times, want 1", n)
@@ -212,8 +213,7 @@ func TestNamed_CloseForgetsTheNameButKeepsTheStatement(t *testing.T) {
 		t.Fatalf("close of an unknown name: err=%v", r.err)
 	}
 
-	// The server kept the statement, so preparing it again costs no Parse on
-	// a replica that has it.
+	// Preparing it again is a real Parse, like any client Parse.
 	before := fc.r1.parses("SELECT 5") + fc.r2.parses("SELECT 5")
 	for i := 0; i < 2; i++ {
 		if r := c.prepare("s1", "SELECT 5"); r.err != nil || !r.has(&pgproto3.ParseComplete{}) {
@@ -223,8 +223,8 @@ func TestNamed_CloseForgetsTheNameButKeepsTheStatement(t *testing.T) {
 		c.send(&pgproto3.Close{ObjectType: 'S', Name: "s1"}, &pgproto3.Sync{})
 		c.untilReady()
 	}
-	if after := fc.r1.parses("SELECT 5") + fc.r2.parses("SELECT 5"); after > 2 || after < before {
-		t.Errorf("replicas parsed SELECT 5 %d times in all, want no more than once each", after)
+	if after := fc.r1.parses("SELECT 5") + fc.r2.parses("SELECT 5"); after < before+2 {
+		t.Errorf("replicas parsed SELECT 5 %d times after %d, want a Parse per prepare", after, before)
 	}
 }
 
@@ -713,10 +713,6 @@ func TestNamed_CloseThenParseIsARealParse(t *testing.T) {
 		t.Errorf("SELECT 83 parsed %d times, want 2", n)
 	}
 	mustRow(t, c.execNamed("s1"), "SELECT 83")
-	// Another session gets the fresh copy.
-	other := fc.connect(t)
-	other.prepare("o", "SELECT 83")
-	mustRow(t, other.execNamed("o"), "SELECT 83")
 	if n := primary.parses("SELECT 83"); n != 2 {
 		t.Errorf("SELECT 83 parsed %d times, want still 2", n)
 	}
@@ -956,19 +952,17 @@ func TestNamed_UnnamedReplayRefusesAChangedResultType(t *testing.T) {
 	}
 }
 
-// A shared copy someone else parsed after the change is known to return the
-// new type. A client that saw the old one is refused without a round trip.
-func TestNamed_SharedCopyOfAnotherShapeIsRefused(t *testing.T) {
+// A client that saw a statement described before its table changed is
+// refused, as Postgres refuses its own statement, even when the connection
+// has a newer copy someone else parsed: that copy returns other columns.
+func TestNamed_OldClientIsRefusedANewerCopy(t *testing.T) {
 	fc, primary := startFakeTxProxy(t, 1)
 	old := fc.connect(t)
 	old.prepare("s1", "SELECT * FROM wide4")
 	primary.wide.Store(20)
 	fresh := fc.connect(t)
-	if r := fresh.prepare("q", "SELECT * FROM wide4"); !isStalePlan(r) {
-		t.Fatalf("fresh client's first prepare: err=%v, want the stale copy's 0A000", r.err)
-	}
 	if r := fresh.prepare("q", "SELECT * FROM wide4"); r.err != nil {
-		t.Fatalf("fresh client's retry: %s %s", r.err.Code, r.err.Message)
+		t.Fatalf("fresh client's prepare: %s %s", r.err.Code, r.err.Message)
 	}
 	before := runs(primary, "SELECT * FROM wide4")
 	if r := old.execNamed("s1"); !isStalePlan(r) {
@@ -980,11 +974,26 @@ func TestNamed_SharedCopyOfAnotherShapeIsRefused(t *testing.T) {
 	mustRow(t, fresh.execNamed("q"), "SELECT * FROM wide4")
 }
 
-// Blocker from the second review: a client whose Parse was answered with a
-// stand-in for a statement that turned out stale must be able to prepare
-// again under the same name, on any connection.
-func TestNamed_StaleStandInIsForgottenEverywhere(t *testing.T) {
+// countResets returns the number of statement resets primary has run. In
+// transaction mode every request that ends outside a transaction gets one
+// as its connection goes back to the pool, just after the reply, so waiting
+// for the count tells a test which connection the pool hands out next (the
+// last one back).
+func countResets(primary *fakePG) func() int {
+	return func() int {
+		primary.mu.Lock()
+		defer primary.mu.Unlock()
+		return primary.resets
+	}
+}
+
+// Third review: a client that connects after the table changed gets what
+// Postgres would give it on the first try, wherever its statement runs. Its
+// Parse is a real one, and an older copy on another connection, described
+// with the old columns, is replayed for it rather than used.
+func TestNamed_FreshClientAfterAChange(t *testing.T) {
 	fc, primary := startFakeTxProxy(t, 2)
+	resets := countResets(primary)
 	a, b := fc.connect(t), fc.connect(t)
 	a.prepare("s1", "SELECT * FROM wide5")
 	// a holds one connection while b parses on the other, so both have a copy.
@@ -995,47 +1004,68 @@ func TestNamed_StaleStandInIsForgottenEverywhere(t *testing.T) {
 	if r := a.exec("COMMIT"); r.err != nil {
 		t.Fatal(r.err)
 	}
-	if n := primary.parses("SELECT * FROM wide5"); n != 2 {
-		t.Fatalf("parsed %d times, want a copy on each connection", n)
-	}
 	primary.wide.Store(20)
 	fresh := fc.connect(t)
-	if r := fresh.prepare("q", "SELECT * FROM wide5"); !isStalePlan(r) {
-		t.Fatalf("first prepare: err=%v, want 0A000", r.err)
+	if r := fresh.prepare("q", "SELECT * FROM wide5"); r.err != nil {
+		t.Fatalf("prepare: %s %s", r.err.Code, r.err.Message)
 	}
-	// The retry works wherever it lands: on the connection that reported the
-	// stale copy, and on the other one, which still has its own.
-	resets := func() int {
-		primary.mu.Lock()
-		defer primary.mu.Unlock()
-		return primary.resets
+	mustRow(t, fresh.execNamed("q"), "SELECT * FROM wide5")
+	// a's prepare, b's, a's COMMIT, fresh's two requests
+	waitUntil(t, func() bool { return resets() == 5 })
+	// a takes the connection fresh just used, so fresh gets the other one.
+	if r := a.exec("BEGIN"); r.err != nil {
+		t.Fatal(r.err)
 	}
-	// Every request that ends outside a transaction gets a reset as its
-	// connection goes back to the pool, just after the reply.
-	released := 4 // a's and b's prepares, a's COMMIT, fresh's prepare
-	for i := 0; i < 2; i++ {
-		waitUntil(t, func() bool { return resets() == released })
-		if i == 1 {
-			// a takes the connection fresh just used (the pool hands out the
-			// last one back), so fresh gets the other.
-			if r := a.exec("BEGIN"); r.err != nil {
-				t.Fatal(r.err)
-			}
-		}
-		released++
-		name := "q" // the same name first: before the fix that got 42P05 for good
-		if i > 0 {
-			name = fmt.Sprintf("q%d", i)
-		}
-		if r := fresh.prepare(name, "SELECT * FROM wide5"); r.err != nil {
-			t.Fatalf("prepare %d: %s %s", i, r.err.Code, r.err.Message)
-		}
+	r := fresh.execNamed("q")
+	mustRow(t, r, "SELECT * FROM wide5")
+	if typ := lastColumnType(t, r); typ != 20 {
+		t.Errorf("column type %d on the other connection, want 20", typ)
 	}
 	if r := a.exec("COMMIT"); r.err != nil {
 		t.Fatal(r.err)
 	}
-	if n := primary.parses("SELECT * FROM wide5"); n != 4 {
-		t.Errorf("parsed %d times, want 4: one fresh copy on each connection", n)
+}
+
+// A client that never described its statement has no shape to check, so an
+// old copy can still answer it with 0A000. Then every copy older than that
+// answer is passed over, on every connection, so its next try works.
+func TestNamed_StaleMarkCoversEveryConnection(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 2)
+	resets := countResets(primary)
+	// A client holds a connection from its startup to its first request, so
+	// h connects only when it's needed.
+	c, d := fc.connect(t), fc.connect(t)
+	parse := func(cl *fakeClient) {
+		cl.send(&pgproto3.Parse{Name: "s1", Query: "SELECT * FROM wide6"}, &pgproto3.Sync{})
+		if r := cl.untilReady(); r.err != nil {
+			t.Fatal(r.err)
+		}
+	}
+	bindExec := func() reply {
+		c.send(&pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{})
+		return c.untilReady()
+	}
+	parse(c)                                // on X
+	if r := c.exec("BEGIN"); r.err != nil { // holds X
+		t.Fatal(r.err)
+	}
+	parse(d) // on Y
+	if r := c.exec("COMMIT"); r.err != nil {
+		t.Fatal(r.err)
+	}
+	primary.wide.Store(20)
+	waitUntil(t, func() bool { return resets() == 3 })
+	if r := bindExec(); !isStalePlan(r) { // X's old copy, as on Postgres
+		t.Fatalf("first run: err=%v, want 0A000", r.err)
+	}
+	waitUntil(t, func() bool { return resets() == 4 })
+	h := fc.connect(t)
+	if r := h.exec("BEGIN"); r.err != nil { // h holds X, so c gets Y
+		t.Fatal(r.err)
+	}
+	mustRow(t, bindExec(), "SELECT * FROM wide6")
+	if r := h.exec("COMMIT"); r.err != nil {
+		t.Fatal(r.err)
 	}
 }
 
