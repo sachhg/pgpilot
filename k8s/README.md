@@ -136,6 +136,10 @@ add a `ServiceMonitor` that selects `app.kubernetes.io/name: pgpilot` on the
 - Reloading the replica set: `SIGHUP` makes pgpilot re-read its config. Update
   the Secret and send the signal (from a debug container, as in the TLS
   section), or roll the Deployment.
+- The liveness probe opens a TCP connection and closes it, so each probe logs
+  a `connection closed before startup` warning (every 10 seconds per pod).
+  It isn't counted as a session. Filter that message out of alerts, or
+  lengthen `periodSeconds` if it's too noisy.
 - With `backend_tls` on `prefer` or `require`, the backend traffic is
   encrypted but the database's cert isn't checked. Use `verify-full` (see
   above) unless that traffic stays on a network you trust.
