@@ -211,8 +211,15 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 			return nil
 		}
 		if n > maxBufferedMessage {
-			// Too big to buffer and inspect: pin and let the relay stream it.
-			return s.pinExtended(ctx, st, &batch{unroutable: "message too large to buffer"})
+			// Too big to buffer and inspect: pin and let the relay stream it. A
+			// Bind or Describe may use the unnamed statement from an earlier
+			// batch, which the pinned backend might not have, so replay it.
+			// If it names its own statement instead, the replay costs a Parse.
+			b := &batch{unroutable: "message too large to buffer"}
+			if t, err := s.in.Peek(1); err == nil && (t[0] == protocol.MsgBind || t[0] == protocol.MsgDescribe) {
+				b.usesPrior = true
+			}
+			return s.pinExtended(ctx, st, b)
 		}
 		msgType, full, err := readMessage(s.in)
 		if err != nil {

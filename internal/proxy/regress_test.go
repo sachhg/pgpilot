@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
+	"github.com/sachhg/pgpilot/internal/classify"
 	"github.com/sachhg/pgpilot/internal/config"
 	"github.com/sachhg/pgpilot/internal/metrics"
 )
@@ -170,15 +171,54 @@ func TestRouting_OversizedFirstMessagePins(t *testing.T) {
 
 	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
 	c := fc.connect(t)
+	// pgx describe-exec: the Parse goes out in one batch, which lands on a
+	// replica, and the Bind in the next. A Bind too big to buffer pins to the
+	// primary, which needs the statement replayed first.
+	c.send(&pgproto3.Parse{Query: "SELECT $1::text"}, &pgproto3.Describe{ObjectType: 'S'}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err != nil {
+		t.Fatal(r.err.Message)
+	}
 	big := &pgproto3.Bind{Parameters: [][]byte{[]byte(strings.Repeat("x", 4<<10))}}
 	c.send(big, &pgproto3.Execute{}, &pgproto3.Sync{})
-	// The fake has no unnamed statement for it, so it fails. What matters is
-	// that the client gets an answer instead of being dropped.
-	if r := c.untilReady(); r.err == nil || r.err.Code != "26000" {
-		t.Fatalf("err = %v, want the backend's 26000", r.err)
+	r := c.untilReady()
+	if r.err != nil {
+		t.Fatalf("oversized Bind of the earlier statement failed: %s %s", r.err.Code, r.err.Message)
+	}
+	if len(r.rows) != 1 || r.rows[0] != [2]string{"primary", "SELECT $1::text"} {
+		t.Fatalf("rows = %q, want the statement run on the pinned primary", r.rows)
 	}
 	if got := c.servedBy("SELECT 1"); got != "primary" {
 		t.Errorf("served by %s, want the pinned primary", got)
+	}
+}
+
+func TestClassifySQL_SessionStateAndPlainReads(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT 1",
+		"SELECT * FROM t WHERE id = $1",
+		"SELECT set_config('app.x', $1, true)",
+		"SELECT set_config('app.x', 'y', 'on'::boolean)",
+		"SELECT pg_advisory_xact_lock(1)",
+		"SELECT pg_try_advisory_xact_lock(1)",
+		"SELECT current_setting('app.x', true)",
+		"SELECT pg_advisory_unlock(1)",
+		"EXPLAIN SELECT 1",
+		"SHOW search_path",
+	} {
+		if c, br := classifySQL(sql); c != classify.Read || br {
+			t.Errorf("%q: class=%v breaks=%v, want a routable read", sql, c, br)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT set_config('app.x', $1, false)",
+		"SELECT set_config('app.x', $1, $2)",
+		"SELECT pg_catalog.pg_advisory_lock(1)",
+		"SELECT * FROM (SELECT pg_try_advisory_lock_shared(1)) s",
+		"WITH a AS (SELECT set_config('a','b',false)) SELECT * FROM a",
+	} {
+		if _, br := classifySQL(sql); !br {
+			t.Errorf("%q: not detected as session state", sql)
+		}
 	}
 }
 
