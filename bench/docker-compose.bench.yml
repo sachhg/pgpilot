@@ -3,6 +3,13 @@
 # hit a direct backend, pgpilot, and pgbouncer under the same conditions.
 #
 # Bring up after `make up`:  make bench-up   (host port 6433 -> pgbouncer)
+#
+# Transaction pooling only keeps named prepared statements working when
+# max_prepared_statements is set (pgbouncer 1.21 added it; 1.22 made 200 the
+# default). We set it to 200 so the named-statement scenarios are fair and
+# match pgpilot's default pool.max_prepared_statements. The dev cluster serves
+# TLS and pgbouncer's server_tls_sslmode defaults to prefer, so we turn it off
+# to match the other cleartext targets.
 name: pgpilot-bench
 
 services:
@@ -20,6 +27,8 @@ services:
       POOL_MODE: transaction
       MAX_CLIENT_CONN: "2000"
       DEFAULT_POOL_SIZE: "25"
+      MAX_PREPARED_STATEMENTS: "200"
+      SERVER_TLS_SSLMODE: disable
       LISTEN_PORT: "6432"
     ports:
       - "6433:6432"
