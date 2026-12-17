@@ -1,0 +1,13 @@
+{
+  "target": "pgpilot-strict",
+  "exec_mode": "cache-statement",
+  "duration": 20000076250,
+  "transactions": 249679,
+  "errors": 0,
+  "tps": 12483.90240512208,
+  "mean": 1281475,
+  "p50": 1113125,
+  "p95": 2343000,
+  "p99": 3258709,
+  "fence_fallback_rate": 0.9989738661220648
+}

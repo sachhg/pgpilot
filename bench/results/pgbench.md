@@ -1,7 +1,9 @@
 # pgbench (TPC-B, write-heavy) baseline
 
+Median of 3 runs.
+
 | target | tps | latency avg |
 | --- | ---: | ---: |
-| direct | 1793 | 8.921 ms |
-| pgbouncer | 1543 | 10.372 ms |
-| pgpilot-strict | 1253 | 12.764 ms |
+| direct | 2673 | 5.985 ms |
+| pgbouncer | 2511 | 6.373 ms |
+| pgpilot-strict | 1834 | 8.725 ms |

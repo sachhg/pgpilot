@@ -1,0 +1,12 @@
+# pgpilot-strict
+pgpilot_routing_decisions_total{reason="fence_fallback",target="primary"} 1.88366e+06
+pgpilot_routing_decisions_total{reason="read",target="replica"} 2.922548e+06
+pgpilot_routing_decisions_total{reason="write",target="primary"} 471696
+
+# pgpilot-relaxed
+pgpilot_routing_decisions_total{reason="read",target="replica"} 4.791571e+06
+pgpilot_routing_decisions_total{reason="write",target="primary"} 465046
+
+# pgpilot-tls
+pgpilot_routing_decisions_total{reason="read",target="replica"} 1.011607e+06
+
