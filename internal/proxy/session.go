@@ -63,6 +63,9 @@ type session struct {
 	// backend this session holds, for them to find.
 	cancels *canceler
 	cancel  *cancelSlot
+	// opened is set once the connection turns out to be a session rather
+	// than a cancel request, and is counted as one.
+	opened bool
 
 	// in buffers everything read from the client after startup. Routing peeks
 	// at it to find extended-protocol batches the client has already
@@ -104,6 +107,10 @@ func (s *session) serve(ctx context.Context) error {
 		s.cancels.handle(ctx, pkt, s.log.With("tls", s.encrypted))
 		return nil
 	}
+	// Anything else is a session, even one turned away below.
+	s.opened = true
+	s.metrics.SessionOpened()
+	s.log.Info("session opened", "tls", s.encrypted)
 	if s.tlsMode == config.TLSRequire && !s.encrypted {
 		return s.reject("28000", "pgpilot requires TLS: connect with sslmode=require or stricter")
 	}

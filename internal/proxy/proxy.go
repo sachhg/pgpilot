@@ -219,13 +219,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	return nil
 }
 
-// handle runs one client session and logs its lifecycle.
+// handle runs one client connection and logs its lifecycle. It only counts
+// as a session once its startup packet turns out not to be a CancelRequest:
+// serve opens it then, and handle closes it.
 func (s *Server) handle(ctx context.Context, client net.Conn) {
 	id := s.sessions.Add(1)
 	log := s.log.With("session", id, "client", client.RemoteAddr().String())
-	log.Info("session opened")
-	s.metrics.SessionOpened()
-	defer s.metrics.SessionClosed()
 
 	sess := &session{
 		client:      client,
@@ -244,7 +243,15 @@ func (s *Server) handle(ctx context.Context, client net.Conn) {
 	if s.tlsMode != config.TLSDisable {
 		sess.tlsConfig = s.cfg.TLS
 	}
-	if err := sess.serve(ctx); err != nil {
+	err := sess.serve(ctx)
+	if !sess.opened {
+		if err != nil {
+			log.Warn("connection closed before startup", "error", err)
+		}
+		return
+	}
+	s.metrics.SessionClosed()
+	if err != nil {
 		log.Warn("session closed", "error", err)
 		return
 	}
