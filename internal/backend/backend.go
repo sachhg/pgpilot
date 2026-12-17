@@ -206,16 +206,24 @@ func (c *Conn) DiscardAll(ctx context.Context) error {
 
 // discardKeepingStatements is DISCARD ALL without DEALLOCATE ALL and DISCARD
 // PLANS, which are the parts that drop prepared statements and their plans.
+// In their place it deallocates every statement that isn't one of pgpilot's
+// shared ones: anything made with SQL PREPARE (from_sql), which a client can
+// hide from detection inside a DO block or a function, and any other
+// protocol-level name, which covers a session's private pgpilot_p statements.
 // As one simple query it runs in an implicit transaction block, which every
 // part of it allows (DISCARD ALL itself doesn't).
 const discardKeepingStatements = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; " +
-	"SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
+	"SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES; " +
+	"DO $pgpilot$DECLARE r record; BEGIN " +
+	"FOR r IN SELECT name FROM pg_prepared_statements WHERE from_sql OR name !~ '^" + StatementPrefix + "[0-9]+$' " +
+	"LOOP EXECUTE format('DEALLOCATE %I', r.name); END LOOP; END$pgpilot$"
 
 // DiscardKeepingStatements clears session state like DiscardAll but leaves the
-// prepared statements pgpilot created, and their plans, in place for the next
-// client. Transaction pooling uses it between transactions when it routes
-// named statements: those statements are pgpilot's, not the client's, so
-// they're safe to share.
+// shared prepared statements pgpilot created, and their plans, in place for
+// the next client. Transaction pooling uses it between transactions when it
+// routes named statements: those statements are pgpilot's, not the client's,
+// and were parsed outside any transaction on a clean connection, so they're
+// safe to share.
 func (c *Conn) DiscardKeepingStatements(ctx context.Context) error {
 	fe, restore := c.frontend(ctx)
 	defer restore()

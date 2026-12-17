@@ -45,7 +45,8 @@ func TestDial_WrongPasswordRejected(t *testing.T) {
 
 // TestDiscardKeepingStatements_KeepsOnlyPreparedStatements checks the reset
 // transaction pooling uses between transactions against a real server: session
-// state goes, a named prepared statement and the ping-proof part of it stay.
+// state goes, and so do private statements and ones made with SQL PREPARE
+// (even hidden in a DO block), while pgpilot's shared statements stay.
 func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -57,7 +58,9 @@ func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 
 	fe, restore := c.frontend(ctx)
 	defer restore()
-	fe.Send(&pgproto3.Parse{Name: "pgpilot_keep", Query: "SELECT 1"})
+	fe.Send(&pgproto3.Parse{Name: "pgpilot_1", Query: "SELECT 1"})
+	fe.Send(&pgproto3.Parse{Name: "pgpilot_p2", Query: "SELECT 2"})
+	fe.Send(&pgproto3.Parse{Name: "client_name", Query: "SELECT 3"})
 	fe.Send(&pgproto3.Sync{})
 	if err := fe.Flush(); err != nil {
 		t.Fatal(err)
@@ -65,10 +68,11 @@ func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 	if err := readToReady(fe); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if err := runSimple(fe, "SET work_mem = '7MB'; CREATE TEMP TABLE kept_tmp (a int); LISTEN kept_ch"); err != nil {
+	if err := runSimple(fe, "SET work_mem = '7MB'; CREATE TEMP TABLE kept_tmp (a int); LISTEN kept_ch; "+
+		"PREPARE plain AS SELECT 4; DO $$ BEGIN EXECUTE 'PREPARE hidden AS SELECT 5'; EXECUTE 'PREPARE pgpilot_9 AS SELECT 6'; END $$"); err != nil {
 		t.Fatal(err)
 	}
-	c.stmts.Add(KeyFor("SELECT 1", nil), "pgpilot_keep")
+	c.stmts.Add(KeyFor("SELECT 1", nil), "pgpilot_1")
 
 	if err := c.Ping(ctx); err != nil {
 		t.Fatal(err)
@@ -83,7 +87,14 @@ func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 	if row[0] == "7MB" || row[1] != "t" || row[2] != "0" {
 		t.Errorf("session state survived the reset: %q", row)
 	}
-	fe.Send(&pgproto3.Describe{ObjectType: 'S', Name: "pgpilot_keep"})
+	row, err = c.QueryRow(ctx, "SELECT string_agg(name, ',' ORDER BY name) FROM pg_prepared_statements")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row[0] != "pgpilot_1" {
+		t.Errorf("statements left after the reset: %q, want only pgpilot_1", row[0])
+	}
+	fe.Send(&pgproto3.Describe{ObjectType: 'S', Name: "pgpilot_1"})
 	fe.Send(&pgproto3.Sync{})
 	if err := fe.Flush(); err != nil {
 		t.Fatal(err)
