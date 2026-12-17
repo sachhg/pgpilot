@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -10,7 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
-	"github.com/sachhg/pgpilot/internal/backend"
 	"github.com/sachhg/pgpilot/internal/protocol"
 )
 
@@ -37,6 +35,15 @@ type sent struct {
 	done   func()
 	failed func(skipped bool)
 
+	// server and client are the statement name this message carries and the
+	// client's name for it, when they differ. An error answering the message
+	// that names server gets client instead.
+	server, client string
+	// stale runs when the server answers the message with an error that says
+	// the statement it named is gone or out of date (26000, 0A000), so the
+	// connection's cache stops handing it out.
+	stale func()
+
 	erred bool // a simple Query or FunctionCall that has seen an error
 }
 
@@ -44,10 +51,10 @@ type sent struct {
 type verdict int
 
 const (
-	forward      verdict = iota
-	drop                 // answers an injected message
-	parseDone            // a stand-in's CloseComplete, sent as ParseComplete
-	errorRenamed         // an error that may name a server-side statement
+	forward   verdict = iota
+	drop              // answers an injected message
+	parseDone         // a stand-in's CloseComplete, sent as ParseComplete
+	errorBody         // an ErrorResponse: the relay reads it and calls failure
 )
 
 // tracker matches a backend's replies to the messages pgpilot sent it. Every
@@ -66,9 +73,6 @@ type tracker struct {
 	// copying is set while the backend is in COPY FROM STDIN and the client
 	// hasn't sent CopyDone or CopyFail yet. The server ignores a Sync then.
 	copying bool
-	// names maps each server-side statement name pgpilot used back to the
-	// client's name for it, so an error that names one reads right.
-	names map[string]string
 }
 
 func newTracker() *tracker { return &tracker{} }
@@ -106,19 +110,6 @@ func (t *tracker) idle() bool {
 	return len(t.q) == 0
 }
 
-// rename records that server is the client's statement client on this backend.
-func (t *tracker) rename(server, client string) {
-	if server == client {
-		return
-	}
-	t.mu.Lock()
-	if t.names == nil || len(t.names) > 4096 {
-		t.names = make(map[string]string)
-	}
-	t.names[server] = client
-	t.mu.Unlock()
-}
-
 // reply accounts for one backend message and says what to do with it.
 func (t *tracker) reply(msgType byte) (verdict, error) {
 	var calls []func()
@@ -137,10 +128,10 @@ func (t *tracker) replyLocked(msgType byte, calls *[]func()) (verdict, error) {
 	for len(t.q) > 0 && (t.q[0].typ == msgCopyDone || t.q[0].typ == msgCopyFail) {
 		t.q = t.q[1:]
 	}
+	if msgType == protocol.MsgErrorResponse {
+		return errorBody, nil
+	}
 	if isAsyncMessage(msgType) || len(t.q) == 0 {
-		if msgType == protocol.MsgErrorResponse {
-			return errorRenamed, nil
-		}
 		return forward, nil
 	}
 	front := t.q[0]
@@ -200,24 +191,6 @@ func (t *tracker) replyLocked(msgType byte, calls *[]func()) (verdict, error) {
 			return forward, err
 		}
 		t.complete(calls)
-	case protocol.MsgErrorResponse:
-		switch front.typ {
-		case protocol.MsgQuery, protocol.MsgFunctionCall:
-			front.erred = true // its ReadyForQuery still follows
-		case protocol.MsgSync:
-			// The implicit commit at Sync failed; ReadyForQuery follows.
-		default:
-			t.q = t.q[1:]
-			if front.failed != nil {
-				f := front.failed
-				*calls = append(*calls, func() { f(false) })
-			}
-			t.skipping = true
-		}
-		if front.quiet {
-			return drop, nil
-		}
-		return errorRenamed, nil
 	case protocol.MsgReadyForQuery:
 		return t.ready(calls)
 	case protocol.MsgCopyInResponse:
@@ -295,30 +268,78 @@ func (t *tracker) ready(calls *[]func()) (verdict, error) {
 	return forward, fmt.Errorf("proxy: backend sent ReadyForQuery with no Sync pending")
 }
 
-// renameError rewrites server-side statement names in an ErrorResponse body
-// back to the client's names. Most bodies don't mention one and come back as
-// they are.
-func (t *tracker) renameError(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"`+backend.StatementPrefix)) {
-		return body
+// failure accounts for an ErrorResponse, given its body, or nil when it was
+// too big to read. It returns the body to send the client, with the
+// statement name put back to the client's if the error is about the
+// statement this message named, and whether to drop it instead.
+func (t *tracker) failure(body []byte) (out []byte, dropIt bool) {
+	var calls []func()
+	t.mu.Lock()
+	out, dropIt = t.failureLocked(body, &calls)
+	t.mu.Unlock()
+	for _, f := range calls {
+		f()
+	}
+	return out, dropIt
+}
+
+func (t *tracker) failureLocked(body []byte, calls *[]func()) ([]byte, bool) {
+	for len(t.q) > 0 && (t.q[0].typ == msgCopyDone || t.q[0].typ == msgCopyFail) {
+		t.q = t.q[1:]
+	}
+	if len(t.q) == 0 {
+		return body, false // a FATAL on its way out, or out of step
+	}
+	front := t.q[0]
+	switch front.typ {
+	case protocol.MsgQuery, protocol.MsgFunctionCall:
+		front.erred = true // its ReadyForQuery still follows
+	case protocol.MsgSync:
+		// The implicit commit at Sync failed; ReadyForQuery follows.
+	default:
+		t.q = t.q[1:]
+		if front.failed != nil {
+			f := front.failed
+			*calls = append(*calls, func() { f(false) })
+		}
+		t.skipping = true
+	}
+	if front.quiet {
+		return body, true
+	}
+	if body == nil || (front.server == "" && front.stale == nil) {
+		return body, false
 	}
 	var e pgproto3.ErrorResponse
 	if err := e.Decode(body); err != nil {
-		return body
+		return body, false
 	}
-	t.mu.Lock()
-	pairs := make([]string, 0, 2*len(t.names))
-	for server, client := range t.names {
-		pairs = append(pairs, `"`+server+`"`, `"`+client+`"`)
+	switch e.Code {
+	case "26000", "0A000":
+		// 26000: the statement isn't there. 0A000: "cached plan must not
+		// change result type", the table changed under it. Either way the
+		// client will prepare it again, and that has to be a real Parse.
+		if front.stale != nil {
+			*calls = append(*calls, front.stale)
+		}
+	case "42P05", "08P01":
+		// A duplicate name, or the wrong number of parameters for it.
+	default:
+		return body, false
 	}
-	t.mu.Unlock()
-	r := strings.NewReplacer(pairs...)
-	e.Message, e.Detail, e.Hint = r.Replace(e.Message), r.Replace(e.Detail), r.Replace(e.Hint)
+	if front.server == "" || front.server == front.client {
+		return body, false
+	}
+	from, to := `"`+front.server+`"`, `"`+front.client+`"`
+	if !strings.Contains(e.Message, from) {
+		return body, false
+	}
+	e.Message = strings.ReplaceAll(e.Message, from, to)
 	out, err := e.Encode(nil)
 	if err != nil {
-		return body
+		return body, false
 	}
-	return out[5:]
+	return out[5:], false
 }
 
 // Message types the tracker reads that protocol doesn't name.
@@ -385,19 +406,29 @@ func relayResponses(dst io.Writer, src io.Reader, tr *tracker, continuous bool) 
 			continue
 		case parseDone:
 			header[0] = protocol.MsgParseComplete
-		case errorRenamed:
-			if bodyLen <= maxErrorBody {
-				body := make([]byte, bodyLen)
-				if _, err := io.ReadFull(src, body); err != nil {
-					return info, err
+		case errorBody:
+			if bodyLen > maxErrorBody {
+				if _, dropIt := tr.failure(nil); dropIt {
+					if _, err := io.CopyN(io.Discard, src, bodyLen); err != nil {
+						return info, err
+					}
+					continue
 				}
-				body = tr.renameError(body)
-				binary.BigEndian.PutUint32(header[1:5], uint32(len(body)+4)) //nolint:gosec // G115: at most maxErrorBody plus a few names
-				if _, err := dst.Write(append(header[:], body...)); err != nil {
-					return info, err
-				}
+				break // stream it as it is
+			}
+			body := make([]byte, bodyLen)
+			if _, err := io.ReadFull(src, body); err != nil {
+				return info, err
+			}
+			body, dropIt := tr.failure(body)
+			if dropIt {
 				continue
 			}
+			binary.BigEndian.PutUint32(header[1:5], uint32(len(body)+4)) //nolint:gosec // G115: at most maxErrorBody plus a name
+			if _, err := dst.Write(append(header[:], body...)); err != nil {
+				return info, err
+			}
+			continue
 		}
 
 		if _, err := dst.Write(header[:]); err != nil {

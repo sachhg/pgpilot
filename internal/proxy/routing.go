@@ -50,6 +50,9 @@ type routeState struct {
 	// limit is max_prepared_statements: how many statements each backend
 	// connection keeps. 0 means named statements aren't routed at all.
 	limit int
+	// status is the transaction status the session's last request ended in.
+	// Only a session that's idle shares prepared statements with others.
+	status protocol.TxStatus
 }
 
 // readFence is the fence reads are checked against: the real one, or one no
@@ -65,6 +68,7 @@ func (st *routeState) readFence() uint64 {
 // connection released here never ran a session-state statement (those pin), so
 // it needs no reset.
 func (st *routeState) release(s *session) {
+	st.stmts.left(st.held) // before another session can acquire it
 	s.manager.ReleaseAt(st.user, st.database, st.heldAddr, st.held)
 	st.drop()
 }
@@ -76,7 +80,9 @@ func (st *routeState) discard(s *session) {
 }
 
 // drop forgets the held backend once it's been released, discarded or handed
-// off.
+// off. Anything that releases it should call st.stmts.left first, so the
+// session's private statements are queued for closing before another session
+// can get the connection.
 func (st *routeState) drop() {
 	st.stmts.left(st.held)
 	st.held = nil
@@ -153,6 +159,7 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 		case st.held == nil:
 		case st.terminated && st.txPooling:
 			// A clean exit mid-transaction: roll back, reset and reuse it.
+			st.stmts.left(st.held)
 			s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, true)
 			st.drop()
 		default:
@@ -346,10 +353,11 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 // names are still rewritten, since the session's statements live under
 // pgpilot's names on the backend.
 func (s *session) pin(ctx context.Context, st *routeState, rw *rewriter, pending []byte) {
-	// From here messages go out as they arrive. What the request replayed is
-	// in the connection's cache if it made it there.
-	rw.hoist, rw.hoisted, rw.used = false, nil, nil
+	// From here messages go out as they arrive, and nothing is shared: the
+	// session pinned because it changed its connection's state.
+	rw.hoist, rw.shared, rw.used = false, false, nil
 	clean := s.relayRewritten(ctx, st.held, rw, pending, nil)
+	st.stmts.left(st.held)
 	s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
 	st.drop()
 }
@@ -466,6 +474,7 @@ func (s *session) exchange(ctx context.Context, conn net.Conn, rest []byte, tr *
 // settle decides what happens to the held backend once a request's reply has
 // been relayed, and reports whether the session is over (because it pinned).
 func (s *session) settle(ctx context.Context, st *routeState, status protocol.TxStatus, breaks bool, rw *rewriter) (done bool) {
+	st.status = status
 	if breaks {
 		s.log.Debug("pinning session to its backend", "backend", st.heldAddr)
 		s.pin(ctx, st, rw, nil)
@@ -475,6 +484,7 @@ func (s *session) settle(ctx context.Context, st *routeState, status protocol.Tx
 		return false // still in a transaction: keep the backend pinned
 	}
 	if st.txPooling {
+		st.stmts.left(st.held)
 		s.releaseBetweenTransactions(st.user, st.database, st.held, st.limit > 0)
 		st.drop()
 		return false

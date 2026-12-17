@@ -344,7 +344,8 @@ func TestNamed_PipelinedWithUnnamed(t *testing.T) {
 	}
 
 	// A pipeline of reads that all use a statement the replica doesn't have
-	// yet replays it once, at the start.
+	// yet replays it at the start of each unit: a unit can't count on a
+	// replay in another one, which might have failed.
 	c.send(&pgproto3.Parse{Name: "p", Query: "SELECT 'p'"}, &pgproto3.Sync{})
 	c.untilReady()
 	fc.waitReplayed(t, fc.primary.lsn.Load())
@@ -359,8 +360,32 @@ func TestNamed_PipelinedWithUnnamed(t *testing.T) {
 		noParseComplete(t, r)
 	}
 	for _, f := range []*fakePG{fc.r1, fc.r2} {
-		if n := f.parses("SELECT 'p'"); n > 1 {
-			t.Errorf("%s parsed the pipelined statement %d times, want at most once", f.name, n)
+		if n := f.parses("SELECT 'p'"); n > 3 {
+			t.Errorf("%s parsed the pipelined statement %d times, want at most once per unit", f.name, n)
+		}
+	}
+}
+
+func TestNamed_FailedReplayIsNotTrustedByTheNextUnit(t *testing.T) {
+	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+	c := fc.connect(t)
+	c.prepare("g", "SELECT * FROM gone")
+	fc.r1.failParse.Store("gone")
+	fc.r2.failParse.Store("gone")
+	// Both units need a replay on a replica that doesn't have the statement.
+	// Each must report why the replay failed, not that the statement is
+	// missing.
+	var msgs []pgproto3.FrontendMessage
+	for i := 0; i < 2; i++ {
+		msgs = append(msgs, &pgproto3.Bind{PreparedStatement: "g"}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	}
+	for round := 0; round < 3; round++ {
+		c.send(msgs...)
+		for i := 0; i < 2; i++ {
+			r := c.untilReady()
+			if r.err != nil && r.err.Code != "42P01" {
+				t.Fatalf("round %d unit %d: %s %s, want the replay's own error", round, i, r.err.Code, r.err.Message)
+			}
 		}
 	}
 }
@@ -571,4 +596,238 @@ func TestNamed_PinnedPipelineReplaysAfterASkippedUnit(t *testing.T) {
 	r := c.untilReady()
 	mustRow(t, r, "SELECT 71")
 	noParseComplete(t, r)
+}
+
+// privateNames lists the private statements on a fake server's connections.
+func privateNames(f *fakePG) []string {
+	var out []string
+	for _, name := range allStatements(f) {
+		if strings.HasPrefix(name, "pgpilot_p") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func TestNamed_ParseInATransactionIsPrivate(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("idle", "SELECT 81") // shared: the session is idle
+
+	if r := c.exec("BEGIN"); r.status != 'T' {
+		t.Fatalf("BEGIN status %q", r.status)
+	}
+	// Same SQL, but inside a transaction: parsed for real, for this session
+	// only, though the connection already has it.
+	if r := c.prepare("intx", "SELECT 81"); r.err != nil || !r.has(&pgproto3.ParseComplete{}) {
+		t.Fatalf("prepare in a transaction: err=%v", r.err)
+	}
+	if n := primary.parses("SELECT 81"); n != 2 {
+		t.Errorf("SELECT 81 parsed %d times, want 2: once shared, once private", n)
+	}
+	if len(privateNames(primary)) != 1 {
+		t.Errorf("statements on the server: %q, want one private", allStatements(primary))
+	}
+	mustRow(t, c.execNamed("intx"), "SELECT 81")
+	mustRow(t, c.execNamed("idle"), "SELECT 81")
+	if r := c.exec("COMMIT"); r.status != 'I' {
+		t.Fatalf("COMMIT status %q", r.status)
+	}
+	// The reset between transactions drops the private statement. It runs
+	// once COMMIT's reply is on its way, so give it a moment. The client's
+	// name still works, now through the shared one.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(privateNames(primary)) > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if p := privateNames(primary); len(p) != 0 {
+		t.Errorf("private statements left after the transaction: %q", p)
+	}
+	mustRow(t, c.execNamed("intx"), "SELECT 81")
+	if n := primary.parses("SELECT 81"); n != 2 {
+		t.Errorf("SELECT 81 parsed %d times after the transaction, want still 2", n)
+	}
+}
+
+func TestNamed_ParseAfterExecuteInTheSameRequestIsPrivate(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("a", "SELECT 84")
+	// BEGIN runs first, so the Parse after it is in a transaction even
+	// though the session was idle when the request started.
+	c.send(&pgproto3.Parse{Query: "BEGIN"}, &pgproto3.Bind{}, &pgproto3.Execute{},
+		&pgproto3.Parse{Name: "b", Query: "SELECT 84"}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err != nil || r.status != 'T' {
+		t.Fatalf("err=%v status=%q", r.err, r.status)
+	}
+	if n := primary.parses("SELECT 84"); n != 2 {
+		t.Errorf("SELECT 84 parsed %d times, want 2", n)
+	}
+	c.exec("COMMIT")
+}
+
+func TestNamed_ParseInAnAbortedTransactionFails(t *testing.T) {
+	fc, _ := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("warm", "SELECT 82")
+	c.exec("BEGIN")
+	c.send(&pgproto3.Execute{Portal: "nope"}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.status != 'E' {
+		t.Fatalf("status %q, want an aborted transaction", r.status)
+	}
+	// Postgres refuses any Parse now, even of SQL the connection has.
+	r := c.prepare("s", "SELECT 82")
+	if r.err == nil || r.err.Code != "25P02" || r.has(&pgproto3.ParseComplete{}) {
+		t.Fatalf("prepare in an aborted transaction: err=%v msgs=%T, want 25P02", r.err, r.msgs)
+	}
+	c.exec("ROLLBACK")
+	// The failed Parse left no trace: the name is free.
+	if r := c.prepare("s", "SELECT 82"); r.err != nil {
+		t.Fatalf("prepare after ROLLBACK: %s %s", r.err.Code, r.err.Message)
+	}
+	mustRow(t, c.execNamed("s"), "SELECT 82")
+}
+
+func TestNamed_PinnedSessionParsesPrivately(t *testing.T) {
+	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+	c := fc.connect(t)
+	c.exec("SET search_path = other")
+	c.prepare("s", "SELECT 85")
+	if len(privateNames(fc.primary)) != 1 {
+		t.Errorf("statements on the pinned backend: %q, want one private", allStatements(fc.primary))
+	}
+	mustRow(t, c.execNamed("s"), "SELECT 85")
+}
+
+func TestNamed_CloseThenParseIsARealParse(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("s1", "SELECT 83")
+	// What a driver does after the server told it the statement is stale.
+	c.send(&pgproto3.Close{ObjectType: 'S', Name: "s1"},
+		&pgproto3.Parse{Name: "s1", Query: "SELECT 83"}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err != nil || !r.has(&pgproto3.ParseComplete{}) {
+		t.Fatalf("close and re-prepare: err=%v", r.err)
+	}
+	if n := primary.parses("SELECT 83"); n != 2 {
+		t.Errorf("SELECT 83 parsed %d times, want 2", n)
+	}
+	mustRow(t, c.execNamed("s1"), "SELECT 83")
+	// Another session gets the fresh copy.
+	other := fc.connect(t)
+	other.prepare("o", "SELECT 83")
+	mustRow(t, other.execNamed("o"), "SELECT 83")
+	if n := primary.parses("SELECT 83"); n != 2 {
+		t.Errorf("SELECT 83 parsed %d times, want still 2", n)
+	}
+}
+
+func TestNamed_StaleStatementIsDroppedAndReplayed(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("s1", "SELECT 86")
+	mustRow(t, c.execNamed("s1"), "SELECT 86")
+	// The statement disappears behind pgpilot's back.
+	for _, name := range allStatements(primary) {
+		primary.dropStatements(name)
+	}
+	r := c.execNamed("s1")
+	if r.err == nil || r.err.Code != "26000" || !strings.Contains(r.err.Message, `"s1"`) {
+		t.Fatalf("after the drop: err=%v, want 26000 naming s1", r.err)
+	}
+	// pgpilot dropped it from the cache, so the next use replays it.
+	for i := 0; i < 2; i++ {
+		r := c.execNamed("s1")
+		mustRow(t, r, "SELECT 86")
+		noParseComplete(t, r)
+	}
+}
+
+func TestNamed_ReservedNamesAreRefused(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	victim := fc.connect(t)
+	victim.prepare("v", "SELECT 87")
+	server := allStatements(primary)[0]
+	c := fc.connect(t)
+	// PREPARE goes last: detection pins the session for it, and the pool has
+	// one connection.
+	for i, sql := range []string{"EXECUTE " + server, "DEALLOCATE " + server, "PREPARE pgpilot_77 AS SELECT 1"} {
+		if i == 2 {
+			mustRow(t, victim.execNamed("v"), "SELECT 87")
+		}
+		c.send(&pgproto3.Query{String: sql})
+		r := c.untilReady()
+		if r.err == nil {
+			t.Errorf("%q went through", sql)
+			continue
+		}
+		if !strings.HasPrefix(sql, "PREPARE") && (r.err.Code != "26000" || !strings.Contains(r.err.Message, `"`+server+`"`)) {
+			t.Errorf("%q: %s %s, want 26000 naming %s", sql, r.err.Code, r.err.Message, server)
+		}
+		// Over the extended protocol too.
+		c.send(&pgproto3.Parse{Query: sql}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+		if r := c.untilReady(); r.err == nil {
+			t.Errorf("extended %q went through", sql)
+		}
+	}
+	for _, ran := range primary.ran() {
+		if strings.Contains(ran, server) && !strings.Contains(ran, "DO $pgpilot$") {
+			t.Errorf("the server ran %q", ran)
+		}
+	}
+}
+
+func TestNamed_ExtendedDeallocate(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	c := fc.connect(t)
+	c.prepare("s1", "SELECT 88")
+	c.prepare("s2", "SELECT 89")
+	run := func(sql string) reply {
+		c.send(&pgproto3.Parse{Query: sql}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+		return c.untilReady()
+	}
+	if r := run("DEALLOCATE s1"); r.err != nil {
+		t.Fatalf("extended DEALLOCATE s1: %s %s", r.err.Code, r.err.Message)
+	}
+	c.send(&pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err == nil || r.err.Code != "26000" {
+		t.Errorf("s1 after DEALLOCATE: err=%v", r.err)
+	}
+	mustRow(t, c.execNamed("s2"), "SELECT 89")
+	for _, name := range allStatements(primary) {
+		if !strings.HasPrefix(name, "pgpilot_") {
+			t.Errorf("client name %q left on the server", name)
+		}
+	}
+
+	if r := run("DEALLOCATE ALL"); r.err != nil {
+		t.Fatalf("extended DEALLOCATE ALL: %s %s", r.err.Code, r.err.Message)
+	}
+	c.send(&pgproto3.Bind{PreparedStatement: "s2"}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if r := c.untilReady(); r.err == nil || r.err.Code != "26000" {
+		t.Errorf("s2 after DEALLOCATE ALL: err=%v", r.err)
+	}
+	// The connection's cache was cleared too, so another session's
+	// statement is parsed again rather than bound to a name that's gone.
+	other := fc.connect(t)
+	other.prepare("o", "SELECT 89")
+	mustRow(t, other.execNamed("o"), "SELECT 89")
+}
+
+func TestNamed_DriftNeverRebindsAnotherSessionsStatement(t *testing.T) {
+	fc, primary := startFakeTxProxy(t, 1)
+	victim := fc.connect(t)
+	victim.prepare("v", "SELECT 90")
+	other := fc.connect(t)
+	other.prepare("x", "SELECT 90") // the same statement on the server
+	// The server loses it without pgpilot seeing.
+	for _, name := range allStatements(primary) {
+		primary.dropStatements(name)
+	}
+	// Reusing x for other SQL goes out under the server name x had, which is
+	// free now, so it goes through. That server name must not stay in the
+	// cache for SELECT 90.
+	other.prepare("x", "SELECT 91")
+	mustRow(t, other.execNamed("x"), "SELECT 91")
+	mustRow(t, victim.execNamed("v"), "SELECT 90")
 }

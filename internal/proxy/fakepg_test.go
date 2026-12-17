@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,6 +132,16 @@ func (f *fakePG) parses(sql string) int {
 		}
 	}
 	return n
+}
+
+// dropStatements deletes every statement named name on every connection, the
+// way a DEALLOCATE pgpilot can't see would.
+func (f *fakePG) dropStatements(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, fc := range f.state {
+		delete(fc.stmts, name)
+	}
 }
 
 func (f *fakePG) record(sql string) {
@@ -263,6 +274,18 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	if fc.skipping {
 		return true
 	}
+	if fc.tx == 'E' {
+		switch m := msg.(type) {
+		case *pgproto3.Parse, *pgproto3.Bind:
+			// Only ROLLBACK and COMMIT get through in an aborted transaction.
+			if p, ok := m.(*pgproto3.Parse); !ok || !isTxEnd(p.Query) {
+				if b, ok := m.(*pgproto3.Bind); !ok || !isTxEnd(fc.stmts[b.PreparedStatement]) {
+					fc.fail("25P02", "current transaction is aborted, commands ignored until end of transaction block", true)
+					return true
+				}
+			}
+		}
+	}
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
 		if _, dup := fc.stmts[m.Name]; dup && m.Name != "" {
@@ -328,6 +351,17 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	return true
 }
 
+func isTxEnd(sql string) bool {
+	u := strings.ToUpper(strings.TrimSpace(sql))
+	return u == "ROLLBACK" || u == "COMMIT"
+}
+
+// raiseRE picks the code and message out of the DO block pgpilot sends to
+// refuse a statement.
+var sharedNameRE = regexp.MustCompile(`^pgpilot_[0-9]+$`)
+
+var raiseRE = regexp.MustCompile(`ERRCODE = '([0-9A-Z]{5})', MESSAGE = '((?:[^']|'')*)'`)
+
 func fakeRowDescription() *pgproto3.RowDescription {
 	return &pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
 		{Name: []byte("server"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
@@ -367,8 +401,16 @@ func (fc *fakeConn) run(sql string, extended bool) {
 		fc.portals = map[string]string{}
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte(upper)})
 	case strings.HasPrefix(upper, "CLOSE ALL;"):
-		// The reset that keeps prepared statements.
+		// The reset that keeps pgpilot's shared prepared statements and
+		// deallocates the rest.
 		fc.portals = map[string]string{}
+		f.mu.Lock()
+		for name := range fc.stmts {
+			if name != "" && !sharedNameRE.MatchString(name) {
+				delete(fc.stmts, name)
+			}
+		}
+		f.mu.Unlock()
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DISCARD SEQUENCES")})
 	case strings.HasPrefix(upper, "DEALLOCATE "):
 		name := strings.TrimSpace(sql[len("DEALLOCATE "):])
@@ -381,6 +423,12 @@ func (fc *fakeConn) run(sql string, extended bool) {
 			return
 		}
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DEALLOCATE")})
+	case strings.HasPrefix(upper, "DO $PGPILOT$"):
+		if m := raiseRE.FindStringSubmatch(sql); m != nil {
+			fc.fail(m[1], strings.ReplaceAll(m[2], "''", "'"), extended)
+			return
+		}
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DO")})
 	case upper == "SELECT PG_CURRENT_WAL_LSN()" && f.lsnFails.Load():
 		fc.fail("XX000", "could not read the WAL position", extended)
 	case upper == "SELECT PG_CURRENT_WAL_LSN()":

@@ -149,14 +149,14 @@ func TestRelayResponses_StandInAnswersAsParseComplete(t *testing.T) {
 	}
 }
 
-func TestRelayResponses_RenamesStatementsInErrors(t *testing.T) {
-	tr := trackerFor('B', 'S')
-	tr.rename("pgpilot_12", "stmtcache_abc")
-	tr.rename("pgpilot_1", "other")
-	in := backendWire(t,
-		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "08P01",
-			Message: `bind message supplies 1 parameters, but prepared statement "pgpilot_12" requires 2`},
-		&pgproto3.ReadyForQuery{TxStatus: 'I'})
+// relayError relays one ErrorResponse answering m, then a ReadyForQuery, and
+// returns the error the client got.
+func relayError(t *testing.T, m *sent, e *pgproto3.ErrorResponse) *pgproto3.ErrorResponse {
+	t.Helper()
+	tr := newTracker()
+	tr.push(m, &sent{typ: protocol.MsgSync})
+	e.Severity = "ERROR"
+	in := backendWire(t, e, &pgproto3.ReadyForQuery{TxStatus: 'I'})
 	var dst bytes.Buffer
 	if _, err := relayResponses(&dst, bytes.NewReader(in), tr, false); err != nil {
 		t.Fatal(err)
@@ -166,12 +166,50 @@ func TestRelayResponses_RenamesStatementsInErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, ok := msg.(*pgproto3.ErrorResponse)
-	if !ok || !strings.Contains(e.Message, `"stmtcache_abc"`) || strings.Contains(e.Message, "pgpilot_") {
-		t.Errorf("error = %#v, want the client's statement name", msg)
+	got, ok := msg.(*pgproto3.ErrorResponse)
+	if !ok {
+		t.Fatalf("client got %T, want an ErrorResponse", msg)
 	}
 	if _, err := fe.Receive(); err != nil {
-		t.Errorf("ReadyForQuery after the rewritten error: %v", err)
+		t.Errorf("ReadyForQuery after the error: %v", err)
+	}
+	return got
+}
+
+func TestRelayResponses_RenamesStatementsInErrors(t *testing.T) {
+	e := relayError(t, &sent{typ: protocol.MsgBind, server: "pgpilot_12", client: "stmtcache_abc"},
+		&pgproto3.ErrorResponse{Code: "08P01",
+			Message: `bind message supplies 1 parameters, but prepared statement "pgpilot_12" requires 2`})
+	if !strings.Contains(e.Message, `"stmtcache_abc"`) || strings.Contains(e.Message, "pgpilot_") {
+		t.Errorf("error = %q, want the client's statement name", e.Message)
+	}
+}
+
+func TestRelayResponses_LeavesOtherErrorsAlone(t *testing.T) {
+	// A RAISE from user code that happens to quote a pgpilot_ name isn't
+	// about the statement, so it reaches the client as written.
+	msg := `value "pgpilot_12" is not allowed`
+	e := relayError(t, &sent{typ: protocol.MsgBind, server: "pgpilot_12", client: "s1"},
+		&pgproto3.ErrorResponse{Code: "P0001", Message: msg})
+	if e.Message != msg {
+		t.Errorf("error = %q, want it untouched", e.Message)
+	}
+	// Nor is a statement error about a name this message didn't carry.
+	e = relayError(t, &sent{typ: protocol.MsgBind, server: "pgpilot_3", client: "s1"},
+		&pgproto3.ErrorResponse{Code: "26000", Message: `prepared statement "pgpilot_4" does not exist`})
+	if !strings.Contains(e.Message, "pgpilot_4") {
+		t.Errorf("error = %q, want it untouched", e.Message)
+	}
+}
+
+func TestRelayResponses_StaleStatementIsReported(t *testing.T) {
+	for _, code := range []string{"0A000", "26000", "42P01"} {
+		stale := false
+		relayError(t, &sent{typ: protocol.MsgBind, server: "pgpilot_1", client: "s1", stale: func() { stale = true }},
+			&pgproto3.ErrorResponse{Code: code, Message: "cached plan must not change result type"})
+		if want := code != "42P01"; stale != want {
+			t.Errorf("%s: stale = %v, want %v", code, stale, want)
+		}
 	}
 }
 

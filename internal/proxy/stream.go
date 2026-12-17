@@ -180,7 +180,9 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 // continuous client relay, pinning the session to the backend for good.
 func (s *session) pinStream(ctx context.Context, st *routeState, rw *rewriter, beDone <-chan struct{}, reason string) (bool, error) {
 	s.log.Debug("pinning session to its backend", "reason", reason, "backend", st.heldAddr)
+	rw.shared = false
 	clean := s.relayRewritten(ctx, st.held, rw, nil, beDone)
+	st.stmts.left(st.held)
 	s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
 	st.drop()
 	return true, nil
