@@ -126,11 +126,15 @@ transaction and routing mode. A CancelRequest with a matching key is sent to
 that backend through the same `backend.Dialer`, so it follows `backend_tls`,
 and nothing is sent when no backend is held.
 
-Before a session gives a backend back to the pool it clears the record and
-waits for any cancel still on its way there. Each forward waits for Postgres
+Each session forwards one cancel at a time, and none when its backend has
+nothing running (at ReadyForQuery with nothing sent since). Before a session
+gives a backend back to the pool it clears the record and waits for any
+cancel still on its way there. Each forward waits for Postgres
 to close the cancel connection, which it does once it has signalled the
 backend, so a cancel can't land on the next client's query. A forward that
-times out (5 seconds) gets its connection closed instead of pooled.
+times out (5 seconds) gets its connection closed instead of pooled. That
+relies on the backend being Postgres itself. A cancel connection isn't
+counted or logged as a session.
 [ADR 0017](adr/0017-cancel-requests.md).
 
 ## Pooling and health

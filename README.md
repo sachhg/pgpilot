@@ -219,7 +219,9 @@ psql "host=pgpilot.internal port=6432 dbname=pgpilot user=pgpilot sslmode=verify
 ```
 
 PostgreSQL 17's `sslnegotiation=direct` works too, as long as the client
-sends the `postgresql` ALPN protocol (libpq 17 does). GSS encryption isn't
+sends the `postgresql` ALPN protocol (libpq 17 does). A client that asks for
+protocol 3.2 (libpq 18 with `max_protocol_version`) is told 3.0 with
+NegotiateProtocolVersion, as Postgres does, and carries on. GSS encryption isn't
 supported: GSSENCRequest gets `N`, and libpq falls back to TLS or cleartext on
 its own. Cancel requests are accepted in cleartext even under `require`,
 because pgx and libpq before 17 send them that way, so the cancel key is what
@@ -456,11 +458,17 @@ it's whichever primary or replica is running the request, and it follows a
 read that fails over.
 
 A cancel never reaches a connection after it has gone back to the pool:
-releasing a connection waits for any cancel still on its way to it. A cancel
-sent before pgpilot has handed a request to a backend (while it waits for a
-pooled connection, say) is dropped, so a server-side `statement_timeout` is
-still worth setting. pgpilot answers nothing on a cancel connection, hit or
-miss, like Postgres. Design in
+releasing a connection waits for any cancel still on its way to it. That
+relies on the backend being Postgres itself, which only closes the cancel
+connection once it has signalled the query; a pooler or cloud proxy between
+pgpilot and Postgres may not. A cancel sent before pgpilot has handed a
+request to a backend (while it waits for a pooled connection, say) is
+dropped, so a server-side `statement_timeout` is still worth setting.
+
+Each session forwards one cancel at a time, and none while its backend is
+idle, so a client looping on cancels can't make Postgres fork a process for
+each one. pgpilot answers nothing on a cancel connection, hit or miss, like
+Postgres, and doesn't count it as a session. Design in
 [`docs/adr/0017-cancel-requests.md`](docs/adr/0017-cancel-requests.md).
 
 ## Benchmarks

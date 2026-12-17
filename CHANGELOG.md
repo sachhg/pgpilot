@@ -117,14 +117,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that fails over), and nothing between them. Releasing a connection waits
   for cancels still on their way to it, so a cancel never lands on the next
   client's query, and a connection whose cancel timed out is closed instead
-  of pooled. Forwards time out after 5 seconds and at most 64 run at once.
+  of pooled. That relies on the backend being Postgres itself, not a pooler
+  in front of it. Each session forwards one cancel at a time, and none while
+  its backend is idle, so a cancel flood can't make Postgres fork a process
+  per cancel. Forwards time out after 5 seconds and at most 64 run at once.
   Nothing is ever sent back on a cancel connection. New metrics
   `pgpilot_cancel_requests_total`, `pgpilot_cancel_requests_forwarded_total`,
-  `pgpilot_cancel_requests_dropped_total{reason}` and
+  `pgpilot_cancel_requests_dropped_total{reason}` (`unknown_key`,
+  `not_held`, `idle`, `already_in_flight`, `overloaded`) and
   `pgpilot_cancel_forward_errors_total`. Rationale in
   `docs/adr/0017-cancel-requests.md`.
+- Clients that ask for protocol 3.2 (libpq 18 with `max_protocol_version`
+  set to `3.2` or `latest`) used to get `FATAL 08P01` and couldn't connect.
+  pgpilot now answers NegotiateProtocolVersion with 3.0 and any `_pq_.`
+  options as unrecognized, like Postgres, and the session goes on at 3.0.
 
 ### Changed
+
+- A connection only counts as a session (in `pgpilot_sessions_opened_total`,
+  `pgpilot_sessions_active` and the "session opened" log) once its first
+  startup packet turns out not to be a CancelRequest. Cancel connections, and
+  connections that drop before a startup packet (a failed TLS handshake, a
+  TCP health check), aren't sessions. The latter are logged as "connection
+  closed before startup".
 
 - pgpilot now sends SSLRequest to every backend by default (`backend_tls`
   `prefer`), so backends that offer TLS get it without a config change.
