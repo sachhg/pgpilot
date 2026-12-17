@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/sachhg/pgpilot/internal/config"
 	"github.com/sachhg/pgpilot/internal/router"
@@ -390,4 +391,92 @@ func TestExtended_TransactionModeKeepsSessionState(t *testing.T) {
 	if _, err := l.Exec(ctx, "SELECT pg_advisory_unlock($1)", int64(4242)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestExtended_SessionUnwindsWhenClientLeavesMidFlood fills every buffer
+// between client, proxy and backend: the backend streams a big result the
+// client never reads, while the client sends a message too big for the
+// buffers. When the client then disconnects, the proxy has to let go of the
+// backend instead of staying blocked writing to it. With a pool of one, the
+// next client only gets a backend if it did, and startProxy's cleanup fails
+// the test if Serve can't shut down. That covers a Flush stream and a session
+// pinned by a named statement.
+func TestExtended_SessionUnwindsWhenClientLeavesMidFlood(t *testing.T) {
+	compose := requireCluster(t)
+	for _, tc := range []struct {
+		name  string
+		named string
+	}{{"flush stream", ""}, {"pinned", "flood"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			tag := "/*flood_" + strings.ReplaceAll(tc.name, " ", "_") + "*/"
+			// Docker Desktop's port forwarding can keep a backend blocked in
+			// ClientWrite after the proxy closed its socket, so end it here
+			// rather than leave it to the next test.
+			t.Cleanup(func() {
+				_, _ = runPsqlOn(compose, "primary", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%"+tag+"%' AND pid <> pg_backend_pid()")
+			})
+			port := startProxy(t, config.ModeTransaction, 1)
+			ctx := context.Background()
+			pc, err := pgconn.Connect(ctx, fmt.Sprintf("host=127.0.0.1 port=%d user=%s password=%s dbname=%s sslmode=disable", port, pgUser, pgPass, pgDB))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := pc.Conn()
+			var buf []byte
+			for _, m := range []pgproto3.FrontendMessage{
+				&pgproto3.Parse{Name: tc.named, Query: "SELECT repeat('x', 1000) " + tag + " FROM generate_series(1, 2000000)"},
+				&pgproto3.Bind{PreparedStatement: tc.named}, &pgproto3.Execute{}, &pgproto3.Flush{},
+			} {
+				buf, _ = m.Encode(buf)
+			}
+			if _, err := raw.Write(buf); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second) // the backend fills every buffer; the client reads nothing
+			big, _ := (&pgproto3.Bind{Parameters: [][]byte{[]byte(strings.Repeat("y", 32<<20))}}).Encode(nil)
+			_ = raw.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			_, _ = raw.Write(big) // stalls partway once the proxy stops reading
+			_ = raw.Close()
+
+			next := connectPgx(t, port, pgx.QueryExecModeExec)
+			var one int
+			if err := next.QueryRow(ctx, "SELECT $1::int", 1).Scan(&one); err != nil {
+				t.Fatalf("next client on a pool of one: %v", err)
+			}
+		})
+	}
+}
+
+// TestExtended_LargeBatchWritePathAndTxMode covers the two other ways a big
+// batch reaches a backend: as a write, which goes out without the read path's
+// synchronous head, and through transaction pooling.
+func TestExtended_LargeBatchWritePathAndTxMode(t *testing.T) {
+	requireCluster(t)
+	run := func(t *testing.T, port int, sql string) {
+		conn := connectPgx(t, port, pgx.QueryExecModeExec)
+		pad := strings.Repeat("x", 1024)
+		b := &pgx.Batch{}
+		for i := 0; i < 4000; i++ {
+			b.Queue(sql, pad, 64)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		br := conn.SendBatch(ctx, b)
+		for i := 0; i < 4000; i++ {
+			var s string
+			if err := br.QueryRow().Scan(&s); err != nil {
+				t.Fatalf("query %d: %v", i, err)
+			}
+		}
+		if err := br.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("routing write", func(t *testing.T) {
+		// random() is volatile, so the classifier treats the batch as a write.
+		run(t, startRoutingProxy(t, config.FenceStrict, nil, nil), "SELECT repeat($1::text, $2::int) FROM (SELECT random()) r")
+	})
+	t.Run("transaction mode", func(t *testing.T) {
+		run(t, startProxy(t, config.ModeTransaction, 2), "SELECT repeat($1::text, $2::int)")
+	})
 }

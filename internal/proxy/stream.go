@@ -41,6 +41,11 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 	conn := st.held.NetConn()
 	start := time.Now()
 
+	// On shutdown, a deadline frees whichever direction is stuck on the
+	// backend. It's stopped before the backend can go back to the pool, and a
+	// backend it fired on is discarded.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+
 	type result struct {
 		info replyInfo
 		err  error
@@ -58,7 +63,10 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 			return
 		}
 		if err != nil {
-			_ = s.client.Close() // unblock the client read below
+			// Unblock the main goroutine whether it's reading the client or
+			// writing to a backend that no one reads any more.
+			_ = conn.SetDeadline(time.Now())
+			_ = s.client.Close()
 		}
 		replied <- result{info, err}
 	}()
@@ -66,6 +74,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 	// abandon stops the backend relay and drops the backend after the client
 	// went away or a write to the backend failed.
 	abandon := func() (bool, error) {
+		stop()
 		_ = conn.SetDeadline(time.Now())
 		select {
 		case <-replied:
@@ -121,8 +130,15 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 
 	select {
 	case <-copying:
+		// relayClient watches ctx from here, and discards the backend if the
+		// deadline already fired.
+		stop()
 		return s.pinStream(ctx, st, beDone, "COPY")
 	case r := <-replied:
+		if !stop() {
+			st.discard(s)
+			return true, nil
+		}
 		if !st.txPooling {
 			s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), time.Since(start).Seconds())
 		}

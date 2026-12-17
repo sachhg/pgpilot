@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -215,14 +214,20 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn, pending []b
 	beDone := make(chan struct{})
 	go func() {
 		defer close(beDone)
+		// Whichever way this ends, unblock the other direction: close the client
+		// so its read fails, and put a deadline on the backend so a write stuck
+		// on a backend nobody reads any more fails too. relayClient clears the
+		// deadline, or the connection is discarded.
+		defer func() {
+			_ = backendConn.SetDeadline(time.Now())
+			_ = s.client.Close()
+		}()
 		if swallowParse {
 			if err := dropParseComplete(s.client, backendConn); err != nil {
-				_ = s.client.Close()
 				return
 			}
 		}
 		_ = protocol.Relay(s.client, backendConn, s.trackBackend)
-		_ = s.client.Close() // unblock the frontend relay if the backend ends first
 	}()
 	return s.relayClient(ctx, backendConn, beDone, pending)
 }
@@ -234,23 +239,11 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn, pending []b
 func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}, pending []byte) (clean bool) {
 	// On server shutdown, close the client and interrupt the backend so both
 	// relay directions unwind, including a write stuck on a backend that
-	// isn't reading; on normal completion the watcher does nothing.
-	watchDone := make(chan struct{})
-	var watcher sync.WaitGroup
-	watcher.Add(1)
-	go func() {
-		defer watcher.Done()
-		select {
-		case <-ctx.Done():
-			_ = s.client.Close()
-			_ = backendConn.SetDeadline(time.Now())
-		case <-watchDone:
-		}
-	}()
-	defer func() {
-		close(watchDone)
-		watcher.Wait()
-	}()
+	// isn't reading. If that fires, the backend is never reused.
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.client.Close()
+		_ = backendConn.SetDeadline(time.Now())
+	})
 
 	terminated, feErr := false, error(nil)
 	if len(pending) > 0 {
@@ -264,14 +257,17 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 	case <-beDone:
 		// The backend relay ended on its own (backend closed, errored, or we are
 		// shutting down): the connection is not reusable.
+		stop()
 		return false
 	default:
 		_ = backendConn.SetReadDeadline(time.Now()) // interrupt the idle backend read
 		<-beDone
-		_ = backendConn.SetDeadline(time.Time{})
 	}
-
-	return terminated && feErr == nil && ctx.Err() == nil
+	if !stop() {
+		return false // shutting down, and the deadline may land at any moment
+	}
+	_ = backendConn.SetDeadline(time.Time{})
+	return terminated && feErr == nil
 }
 
 // dropParseComplete relays backend messages from src to dst up to the first
