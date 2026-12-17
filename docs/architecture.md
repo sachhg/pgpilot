@@ -14,10 +14,10 @@ decision has an [ADR](adr/), indexed in [`docs/adr/README.md`](adr/README.md).
 | Package | Responsibility |
 | --- | --- |
 | `cmd/pgpilot` | Entry point: load config, build the backend dialer, manager/registry/policy/metrics and client TLS, serve the proxy and the metrics endpoint, reload replicas and both TLS configs on `SIGHUP`. |
-| `internal/proxy` | The client-facing server and per-session state machine: TLS negotiation (SSLRequest, direct TLS, `allow`/`require`), SCRAM auth, per-query classification, routing, fencing, and failover. |
+| `internal/proxy` | The client-facing server and per-session state machine: TLS negotiation (SSLRequest, direct TLS, `allow`/`require`), SCRAM auth, per-query classification, routing, fencing, failover, and cancel requests. |
 | `internal/protocol` | Wire-message framing and the transaction-status tracker, over `pgproto3`. |
 | `internal/scram` | SCRAM-SHA-256, both the server side (verify clients) and the client side (authenticate to backends). |
-| `internal/backend` | The `Dialer` that opens every backend connection (TCP, SSLRequest and TLS per `backend_tls`), and the `Manager` of per-`(user, database, address)` connection pools; a `Conn` is a SCRAM-authenticated backend connection. |
+| `internal/backend` | The `Dialer` that opens every backend connection (TCP, SSLRequest and TLS per `backend_tls`) and sends cancel requests the same way, and the `Manager` of per-`(user, database, address)` connection pools; a `Conn` is a SCRAM-authenticated backend connection. |
 | `internal/pool` | A bounded, health-checked connection pool with backpressure and idle reaping. |
 | `internal/config` | JSON configuration: listen/primary/replicas/users, pool, health, fencing, routing, observability, client and backend TLS. |
 | `internal/tlsconf` | Loads TLS material for both sides: the server cert, key and client CA the proxy serves clients with, and the backend CA, client cert and mode the dialer uses. Both pick up `SIGHUP` reloads. |
@@ -27,7 +27,7 @@ decision has an [ADR](adr/), indexed in [`docs/adr/README.md`](adr/README.md).
 | `internal/router` | The routing policy that picks among eligible replicas: round-robin, least-in-flight, or latency-scored. |
 | `internal/metrics` | Prometheus instrumentation and the scrape-time state collector. |
 | `internal/faultproxy` | Test-only TCP fault injector (blackhole, sever, latency). |
-| `internal/pgtest` | Test-only fake Postgres that speaks SSLRequest and TLS, for tests of anything that dials. |
+| `internal/pgtest` | Test-only fake Postgres that speaks SSLRequest and TLS and records cancel requests, for tests of anything that dials. |
 | `internal/bench` | Benchmark harness: workload runner, statistics, and SVG charts. |
 
 ## Session lifecycle
@@ -116,6 +116,23 @@ flowchart TD
   Writes and mid-response faults aren't retried.
   [ADR 0012](adr/0012-fault-tolerance.md).
 
+## Cancel requests
+
+Each session gets a made-up pid and a random secret in BackendKeyData, kept in
+a proxy-wide map until the session ends. The session also records the backend
+it holds right now (address, real pid, real key): for the whole session in
+session mode or once pinned, and for the current transaction or request in
+transaction and routing mode. A CancelRequest with a matching key is sent to
+that backend through the same `backend.Dialer`, so it follows `backend_tls`,
+and nothing is sent when no backend is held.
+
+Before a session gives a backend back to the pool it clears the record and
+waits for any cancel still on its way there. Each forward waits for Postgres
+to close the cancel connection, which it does once it has signalled the
+backend, so a cancel can't land on the next client's query. A forward that
+times out (5 seconds) gets its connection closed instead of pooled.
+[ADR 0017](adr/0017-cancel-requests.md).
+
 ## Pooling and health
 
 Backends are pooled per `(user, database, address)`, and every connection is
@@ -139,8 +156,8 @@ replica set live. [ADR 0007](adr/0007-replica-registry-and-health.md).
 ## Observability
 
 When `observability.metrics_addr` is set, pgpilot serves Prometheus metrics
-(sessions, routing decisions, fence fallbacks, read failovers, per-target query
-latency, per-backend lag and pool saturation), plus `pprof` if you turn it on.
+(sessions, routing decisions, fence fallbacks, read failovers, cancel requests,
+per-target query latency, per-backend lag and pool saturation), plus `pprof` if you turn it on.
 Every routing decision is logged at debug with a session id.
 [ADR 0010](adr/0010-observability.md).
 

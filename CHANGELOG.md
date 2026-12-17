@@ -105,6 +105,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps on each backend connection, closing the least recently used. 0 turns
   named-statement routing off, and named statements pin the session like
   before.
+- Cancel requests are forwarded (Phase 16). Ctrl-C in psql, pgx context
+  cancellation and JDBC `Statement.cancel` and `setQueryTimeout` used to do
+  nothing through pgpilot; now the query fails with `57014` as it would on
+  Postgres. Each session gets a random pid (positive, unique among live
+  sessions) and a crypto/rand secret in BackendKeyData, compared in constant
+  time. A matching CancelRequest goes to the backend the session holds right
+  then, through the backend dialer so it follows `backend_tls`: the session's
+  own backend in session mode or once pinned, the one held for the current
+  transaction or request in transaction and routing mode (it follows a read
+  that fails over), and nothing between them. Releasing a connection waits
+  for cancels still on their way to it, so a cancel never lands on the next
+  client's query, and a connection whose cancel timed out is closed instead
+  of pooled. Forwards time out after 5 seconds and at most 64 run at once.
+  Nothing is ever sent back on a cancel connection. New metrics
+  `pgpilot_cancel_requests_total`, `pgpilot_cancel_requests_forwarded_total`,
+  `pgpilot_cancel_requests_dropped_total{reason}` and
+  `pgpilot_cancel_forward_errors_total`. Rationale in
+  `docs/adr/0017-cancel-requests.md`.
 
 ### Changed
 

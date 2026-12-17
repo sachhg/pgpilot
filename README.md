@@ -221,8 +221,9 @@ psql "host=pgpilot.internal port=6432 dbname=pgpilot user=pgpilot sslmode=verify
 PostgreSQL 17's `sslnegotiation=direct` works too, as long as the client
 sends the `postgresql` ALPN protocol (libpq 17 does). GSS encryption isn't
 supported: GSSENCRequest gets `N`, and libpq falls back to TLS or cleartext on
-its own. Cancel requests are still accepted in cleartext under `require`,
-because pgx and libpq before 17 send them that way. Design in
+its own. Cancel requests are accepted in cleartext even under `require`,
+because pgx and libpq before 17 send them that way, so the cancel key is what
+guards them (see [Cancel requests](#cancel-requests)). Design in
 [`docs/adr/0015-client-tls.md`](docs/adr/0015-client-tls.md).
 
 ### TLS to the backends
@@ -391,6 +392,7 @@ The exported metrics cover:
   cleartext), and backend TLS failures;
 - routing decisions by `target` and `reason`, fence fallbacks, and read
   failovers;
+- cancel requests received, forwarded, dropped (by reason) and failed;
 - query latency as a histogram per target (so p50/p95/p99 come from
   `histogram_quantile`);
 - per-backend health and replication lag (bytes and seconds);
@@ -435,6 +437,31 @@ break. Named prepared statements work in transaction mode without pinning, and
 stay on a backend between transactions unless `pool.max_prepared_statements` is
 0. See
 [`docs/adr/0005-transaction-pooling-and-feature-detection.md`](docs/adr/0005-transaction-pooling-and-feature-detection.md).
+
+### Cancel requests
+
+Ctrl-C in psql, pgx context cancellation and JDBC's `Statement.cancel` and
+`setQueryTimeout` all work through pgpilot. Each session gets its own random
+pid and secret in BackendKeyData, and a CancelRequest carrying them is sent on
+to the backend running the session's query, over TLS when `backend_tls` says
+so. The query fails with `57014` like it would on Postgres. pgx only sends a
+CancelRequest when you set `CancelRequestContextWatcherHandler`; by default it
+closes the connection instead.
+
+Which backend gets the cancel depends on the mode. In session mode, and once a
+session is pinned, it's the session's own backend. In transaction mode it's
+the backend held for the current transaction or request, and between those a
+cancel does nothing, the same as a cancel to an idle Postgres. In routing mode
+it's whichever primary or replica is running the request, and it follows a
+read that fails over.
+
+A cancel never reaches a connection after it has gone back to the pool:
+releasing a connection waits for any cancel still on its way to it. A cancel
+sent before pgpilot has handed a request to a backend (while it waits for a
+pooled connection, say) is dropped, so a server-side `statement_timeout` is
+still worth setting. pgpilot answers nothing on a cancel connection, hit or
+miss, like Postgres. Design in
+[`docs/adr/0017-cancel-requests.md`](docs/adr/0017-cancel-requests.md).
 
 ## Benchmarks
 
