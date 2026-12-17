@@ -106,6 +106,9 @@ func run(args []string) error {
 		Policy:     policy,
 		Metrics:    m,
 		Logger:     logger,
+		// Cancels go through the same Dialer as everything else, so they
+		// follow backend_tls.
+		Dialer: bs.dialer,
 	}
 	if clientTLS != nil {
 		pcfg.TLS = clientTLS.Config()
@@ -136,9 +139,10 @@ func run(args []string) error {
 }
 
 // backendSet is everything that opens connections to Postgres: the pool
-// manager and the health poller. Both go through one Dialer, so backend_tls
-// covers pooled connections, fence queries (which run on them) and health and
-// lag polls alike, and a reload that swaps tls reaches all of them.
+// manager, the health poller and, through dialer, forwarded cancel requests.
+// All of them go through one Dialer, so backend_tls covers pooled
+// connections, fence queries (which run on them), health and lag polls and
+// cancels alike, and a reload that swaps tls reaches all of them.
 type backendSet struct {
 	tls    *tlsconf.Client
 	dialer *backend.Dialer
