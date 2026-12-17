@@ -283,7 +283,10 @@ func startRoutingProxySize(t *testing.T, size int) int {
 		}})
 	ctx, cancel := context.WithCancel(context.Background())
 	reg.Start(ctx, []registry.Backend{{Name: "primary", Addr: cfg.Primary}, {Name: "replica1", Addr: replicaHostPorts[0]}, {Name: "replica2", Addr: replicaHostPorts[1]}})
-	srv := proxy.New(proxy.Config{ListenAddr: "0.0.0.0:0", Users: cfg, Manager: mgr, Registry: reg, Logger: log})
+	srv, err := proxy.New(proxy.Config{ListenAddr: "0.0.0.0:0", Users: cfg, Manager: mgr, Registry: reg, Logger: log})
+	if err != nil {
+		t.Fatal(err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)
