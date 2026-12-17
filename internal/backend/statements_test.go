@@ -102,3 +102,21 @@ func TestStatements_PrivateNamesAreDistinct(t *testing.T) {
 		t.Errorf("names %q and %q", a, b)
 	}
 }
+
+func TestStatements_StaleMarkCoversOlderCopies(t *testing.T) {
+	var a, b Statements
+	k := KeyFor("SELECT stale_mark", nil)
+	a.Add(k, "pgpilot_1")
+	b.Add(k, "pgpilot_1")
+	MarkStale(k)
+	if _, ok := a.Lookup(k); ok {
+		t.Error("a copy from before the mark is still handed out")
+	}
+	b.Add(k, "pgpilot_2") // parsed again after the mark
+	if name, ok := b.Lookup(k); !ok || name != "pgpilot_2" {
+		t.Errorf("lookup = %q %v, want the copy added after the mark", name, ok)
+	}
+	if got := a.Evict(10, nil); !slices.Equal(got, []string{"pgpilot_1"}) {
+		t.Errorf("evict = %q, want the stale copy closed", got)
+	}
+}

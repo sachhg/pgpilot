@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // StatementPrefix starts the name of every prepared statement pgpilot creates
@@ -56,8 +57,42 @@ type Statements struct {
 }
 
 type statement struct {
-	key  StatementKey
-	name string
+	key   StatementKey
+	name  string
+	added uint64 // staleClock when it was added
+}
+
+// Stale marks are shared by every connection: when one connection's copy of
+// a statement turns out stale (its table changed shape), every other copy
+// prepared before that is suspect too, and is parsed again rather than
+// handed out. A mark is a tick of staleClock, which every Add also ticks, so
+// a copy added after the mark is trusted.
+var (
+	staleClock atomic.Uint64
+	staleMu    sync.Mutex
+	staleAt    map[StatementKey]uint64
+)
+
+// maxStaleMarks bounds the marks kept. Forgetting them all only means a
+// stale copy can be handed out once more, and dropped again when the server
+// says so.
+const maxStaleMarks = 10000
+
+// MarkStale says every copy of statement k prepared until now, on any
+// connection, is out of date.
+func MarkStale(k StatementKey) {
+	staleMu.Lock()
+	defer staleMu.Unlock()
+	if staleAt == nil || len(staleAt) >= maxStaleMarks {
+		staleAt = make(map[StatementKey]uint64)
+	}
+	staleAt[k] = staleClock.Add(1)
+}
+
+func markedSince(k StatementKey, added uint64) bool {
+	staleMu.Lock()
+	defer staleMu.Unlock()
+	return staleAt[k] > added
 }
 
 // Lookup returns the server-side name of the statement with key k, and marks
@@ -69,8 +104,15 @@ func (s *Statements) Lookup(k StatementKey) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	st := e.Value.(*statement)
+	if markedSince(k, st.added) {
+		s.lru.Remove(e)
+		delete(s.byKey, k)
+		s.orphans = append(s.orphans, st.name)
+		return "", false
+	}
 	s.lru.MoveToFront(e)
-	return e.Value.(*statement).name, true
+	return st.name, true
 }
 
 // NewName returns a statement name not used on this connection before.
@@ -107,10 +149,11 @@ func (s *Statements) Add(k StatementKey, name string) {
 			s.orphans = append(s.orphans, st.name)
 			st.name = name
 		}
+		st.added = staleClock.Add(1)
 		s.lru.MoveToFront(e)
 		return
 	}
-	s.byKey[k] = s.lru.PushFront(&statement{key: k, name: name})
+	s.byKey[k] = s.lru.PushFront(&statement{key: k, name: name, added: staleClock.Add(1)})
 }
 
 // Drop forgets statement k if the cache has it as name, and closes name with
