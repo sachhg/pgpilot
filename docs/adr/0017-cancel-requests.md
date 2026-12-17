@@ -47,18 +47,27 @@ up a pid and a secret and sends them in BackendKeyData:
   unknown, so the time taken says nothing about it.
 
 **Speak protocol 3.0 only, so keys stay 4 bytes.** Postgres 18 added protocol
-3.2, where the server can hand out cancel keys up to 256 bytes. pgpilot
-doesn't negotiate 3.2 with clients or backends, so every key it hands out and
-every key it gets from a backend is 4 bytes. A CancelRequest with a longer key
-can't match any session and is dropped like any other bad key. libpq 18 still
-asks for 3.0 unless `max_protocol_version` says otherwise.
+3.2, where the server can hand out cancel keys up to 256 bytes. pgpilot talks
+3.0 to clients and backends, so every key it hands out and every key it gets
+from a backend is 4 bytes. A CancelRequest with a longer key can't match any
+session and is dropped like any other bad key.
+
+A client that asks for a newer 3.x (libpq 18 with `max_protocol_version` set
+to `3.2` or `latest`) gets what Postgres would send it:
+NegotiateProtocolVersion with 3.0 and any `_pq_.` options listed as
+unrecognized, and then the session carries on at 3.0. pgpilot reads the
+StartupMessage itself for this, since pgproto3 only takes 3.0. Postgres
+sends the whole version number in that message (196608), not just the
+minor, and libpq 18 refuses a bare 0 as a downgrade to before 3.0, which
+the psql 18 integration test caught. Another major version gets `0A000`.
+libpq 18 asks for 3.0 by default.
 
 **Record the backend a session holds, under one lock.** Each session has a
 small cancel record: the backend's address, its real pid and its real key,
-and a count of forwards in flight. The session sets it when it takes a
-backend and clears it before the backend goes back to the pool. The cancel
-path copies it under the same mutex. If nothing is held, the cancel is
-dropped.
+whether a forward is under way, and whether the backend has anything to
+cancel. The session sets it when it takes a backend and clears it before the
+backend goes back to the pool. The cancel path copies it under the same
+mutex. If nothing is held, the cancel is dropped.
 
 What counts as held, by mode:
 
@@ -77,6 +86,31 @@ Once a request's ReadyForQuery has gone to the client and the session is
 idle, the record is cleared before anything else happens on that backend
 (the fence query, the reset between transactions, the release).
 
+**Forward one cancel at a time, and only when something is running.** A
+forward costs the backend a new connection, which in Postgres is a forked
+process. Without limits one client looping on cancels for its own idle
+session made about 2,400 of those a second, and a direct connect to the
+primary went from 2ms to 25ms. And one session whose backend was slow to
+close cancel connections could take every forward slot. So:
+
+- A session has at most one forward under way. A cancel that comes while
+  one is going is dropped (`already_in_flight`): the one going will stop the
+  query if anything does.
+- A cancel for a backend that's idle is dropped (`idle`). Idle means pgpilot
+  knows nothing has been sent to it since its last ReadyForQuery, so
+  Postgres would throw the cancel away. In transaction and routing mode the
+  session marks the backend busy before it writes a request and idle once
+  the request's last ReadyForQuery is in. In session mode the relay counts
+  the Query, Sync and FunctionCall messages it passes on against the
+  ReadyForQuery messages that come back, and anything else sent after the
+  last of those (a batch that ends in Flush, say) keeps the backend busy. A
+  Sync the server ignores during COPY leaves the count high, which errs
+  toward forwarding. A pinned session's backend counts as busy for good,
+  since its relay doesn't track this.
+
+So a client gets at most a few forwards per query it runs, however many
+cancels it sends, and none while it's idle.
+
 **Close the release race by waiting.** Clearing the record before release
 isn't enough on its own. A cancel can copy the record, then the session
 releases the backend, another session takes it and starts a query, and only
@@ -84,7 +118,11 @@ then does the cancel reach the server. So:
 
 - Each forward waits for the backend to close the cancel connection.
   Postgres closes it after it has signalled the backend (or decided not to),
-  so the close means the signal is already sent.
+  so the close means the signal is already sent. This is what the guarantee
+  rests on, so it only holds when pgpilot talks to Postgres itself. A pooler
+  or a cloud proxy between pgpilot and Postgres might close the cancel
+  connection before the backend has been signalled, or pass the cancel on
+  later, and then a cancel could still land on the next client's query.
 - Clearing the record before a release waits for forwards still in flight.
   In the usual case there are none and it costs a lock.
 - A forward that times out without the close leaves the record marked. That
@@ -112,9 +150,10 @@ cancel in cleartext to a TLS backend would leak the key, and the dial path
 test fails if anything dials around the Dialer.
 
 - Each forward has 5 seconds, dial included.
-- At most 64 forwards run at once. Past that, cancels are dropped, so a flood
-  can't use up file descriptors. A cancel with a wrong key never reaches a
-  backend at all.
+- At most 64 forwards run at once. Past that, cancels are dropped
+  (`overloaded`), so a flood can't use up file descriptors. With one forward
+  per session, it takes 64 sessions with queries running to fill them. A
+  cancel with a wrong key never reaches a backend at all.
 - The client's cancel connection stays open until the forward is done, then
   closes. libpq and pgx wait for that close, so when they see it the signal
   has gone out, like with Postgres.
@@ -137,8 +176,13 @@ would from Postgres, and parsing it again works.
 **Count it.** `pgpilot_cancel_requests_total` counts every CancelRequest,
 `pgpilot_cancel_requests_forwarded_total` the ones a backend acknowledged,
 `pgpilot_cancel_requests_dropped_total{reason}` the ones that went nowhere
-(`unknown_key`, `not_held`, `overloaded`), and
+(`unknown_key`, `not_held`, `idle`, `already_in_flight`, `overloaded`), and
 `pgpilot_cancel_forward_errors_total` the forwards that failed or timed out.
+
+A cancel connection isn't a session. It isn't logged as one or counted in
+`pgpilot_sessions_opened_total` and `pgpilot_sessions_active`; a connection
+becomes a session once its first startup packet turns out to be something
+other than a CancelRequest. The cancel metrics above count the rest.
 
 ## Consequences
 
@@ -154,6 +198,11 @@ would from Postgres, and parsing it again works.
     backend (session mode, pinned sessions, inside a transaction), and
     Postgres has the same race. pgx sleeps 100ms after a cancel for this
     reason.
+  - A cancel that gets to pgpilot before pgpilot has passed on the query it
+    was meant for finds the backend idle and is dropped. Postgres has the
+    same gap: a backend that hasn't read the query yet throws the cancel
+    away. Clients send a cancel long after the query, so it's only a race
+    in theory.
   - In transaction and routing mode, a cancel sent before pgpilot has handed
     the request to a backend is dropped, and the query then runs. That covers
     a request waiting for a pooled connection when the pool is full, and a
@@ -168,8 +217,13 @@ would from Postgres, and parsing it again works.
   cancel skips mTLS. A wrong key costs pgpilot a map lookup and no backend
   work. There's no per-source rate limit, so a network that lets untrusted
   hosts reach pgpilot should firewall it, the same advice as for Postgres.
-- A client that asks for protocol 3.2 in its StartupMessage is turned away
-  with a startup error today instead of being negotiated down to 3.0.
+- The no-cross-session guarantee needs real Postgres on the other end of
+  the cancel connection (see above). Behind PgBouncer, RDS Proxy or a
+  similar layer, the window is whatever that layer leaves.
+- Connections that fail before sending a startup packet (a failed TLS
+  handshake, a TCP health check) no longer count as sessions either. They're
+  logged as "connection closed before startup", and TLS failures still have
+  their own metric.
 
 ### Alternatives we turned down
 
@@ -184,3 +238,7 @@ would from Postgres, and parsing it again works.
   out.
 - **Only a generation check.** See above: it narrows the race without
   closing it.
+- **A per-source rate limit on cancels.** Cancels come from many short
+  connections, often through NAT, and a limit by source would drop real
+  cancels. Limiting per session and skipping idle backends bounds the load
+  any one key holder can put on the backend instead.
