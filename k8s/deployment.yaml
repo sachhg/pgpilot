@@ -59,7 +59,18 @@ spec:
             - name: config
               mountPath: /etc/pgpilot
               readOnly: true
+            - name: tls
+              mountPath: /etc/pgpilot-tls
+              readOnly: true
       volumes:
         - name: config
           secret:
             secretName: pgpilot-config
+        # The client TLS cert and key, from a kubernetes.io/tls Secret. It's
+        # optional so the pod still starts without one; point tls.cert_file and
+        # tls.key_file in the config at /etc/pgpilot-tls/tls.crt and tls.key
+        # once it exists. See k8s/README.md.
+        - name: tls
+          secret:
+            secretName: pgpilot-tls
+            optional: true
