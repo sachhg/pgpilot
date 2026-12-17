@@ -45,7 +45,12 @@ type Conn struct {
 	// setting, so Stale can retire the connection once it's turned off.
 	trusted    bool
 	allowTrust *atomic.Bool
+	stmts Statements
 }
+
+// Statements returns the prepared statements pgpilot has created on this
+// connection. Reset and DiscardAll clear it along with the server's copy.
+func (c *Conn) Statements() *Statements { return &c.stmts }
 
 // Close closes the underlying connection.
 func (c *Conn) Close() error { return c.raw.Close() }
@@ -175,6 +180,7 @@ func (c *Conn) authenticate(user, password, database string, allowTrust bool) er
 func (c *Conn) Reset(ctx context.Context) error {
 	fe, restore := c.frontend(ctx)
 	defer restore()
+	c.stmts.Clear()
 	if err := runSimple(fe, "ROLLBACK"); err != nil {
 		return fmt.Errorf("backend: reset rollback: %w", err)
 	}
@@ -191,8 +197,31 @@ func (c *Conn) Reset(ctx context.Context) error {
 func (c *Conn) DiscardAll(ctx context.Context) error {
 	fe, restore := c.frontend(ctx)
 	defer restore()
+	c.stmts.Clear()
 	if err := runSimple(fe, "DISCARD ALL"); err != nil {
 		return fmt.Errorf("backend: discard all: %w", err)
+	}
+	return nil
+}
+
+// discardKeepingStatements is DISCARD ALL without DEALLOCATE ALL and DISCARD
+// PLANS, which are the parts that drop prepared statements and their plans.
+// As one simple query it runs in an implicit transaction block, which every
+// part of it allows (DISCARD ALL itself doesn't).
+const discardKeepingStatements = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; " +
+	"SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
+
+// DiscardKeepingStatements clears session state like DiscardAll but leaves the
+// prepared statements pgpilot created, and their plans, in place for the next
+// client. Transaction pooling uses it between transactions when it routes
+// named statements: those statements are pgpilot's, not the client's, so
+// they're safe to share.
+func (c *Conn) DiscardKeepingStatements(ctx context.Context) error {
+	fe, restore := c.frontend(ctx)
+	defer restore()
+	if err := runSimple(fe, discardKeepingStatements); err != nil {
+		c.stmts.Clear()
+		return fmt.Errorf("backend: discard: %w", err)
 	}
 	return nil
 }
