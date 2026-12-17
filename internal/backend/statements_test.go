@@ -120,3 +120,21 @@ func TestStatements_StaleMarkCoversOlderCopies(t *testing.T) {
 		t.Errorf("evict = %q, want the stale copy closed", got)
 	}
 }
+
+func TestStatements_ShapeBelongsToOneCopy(t *testing.T) {
+	var c Statements
+	k := KeyFor("SELECT shape", nil)
+	c.Add(k, "pgpilot_1")
+	if _, ok := c.Shape(k, "pgpilot_1"); ok {
+		t.Fatal("a shape before anything described it")
+	}
+	c.SetShape(k, "pgpilot_1", []uint32{23})
+	c.SetShape(k, "pgpilot_9", []uint32{20}) // not the cached copy: ignored
+	if got, ok := c.Shape(k, "pgpilot_1"); !ok || !slices.Equal(got, []uint32{23}) {
+		t.Errorf("shape = %v %v, want [23]", got, ok)
+	}
+	c.Add(k, "pgpilot_2")
+	if _, ok := c.Shape(k, "pgpilot_2"); ok {
+		t.Error("a new copy kept the old copy's shape")
+	}
+}

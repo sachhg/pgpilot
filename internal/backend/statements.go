@@ -60,6 +60,10 @@ type statement struct {
 	key   StatementKey
 	name  string
 	added uint64 // staleClock when it was added
+	// shape is the result column types the server described for it, nil
+	// until something describes it. A statement's shape never changes: if
+	// its tables change under it, the server refuses to run it instead.
+	shape []uint32
 }
 
 // Stale marks are shared by every connection: when one connection's copy of
@@ -147,13 +151,38 @@ func (s *Statements) Add(k StatementKey, name string) {
 		st := e.Value.(*statement)
 		if st.name != name {
 			s.orphans = append(s.orphans, st.name)
-			st.name = name
+			st.name, st.shape = name, nil
 		}
 		st.added = staleClock.Add(1)
 		s.lru.MoveToFront(e)
 		return
 	}
 	s.byKey[k] = s.lru.PushFront(&statement{key: k, name: name, added: staleClock.Add(1)})
+}
+
+// Shape returns the result column types the server described for statement
+// k under name, if anything described it.
+func (s *Statements) Shape(k StatementKey, name string) ([]uint32, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.byKey[k]; ok {
+		if st := e.Value.(*statement); st.name == name && st.shape != nil {
+			return st.shape, true
+		}
+	}
+	return nil, false
+}
+
+// SetShape records the result column types the server described for
+// statement k under name.
+func (s *Statements) SetShape(k StatementKey, name string, shape []uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.byKey[k]; ok {
+		if st := e.Value.(*statement); st.name == name {
+			st.shape = shape
+		}
+	}
 }
 
 // Drop forgets statement k if the cache has it as name, and closes name with
