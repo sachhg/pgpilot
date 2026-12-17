@@ -69,7 +69,7 @@ func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 	if err := runSimple(fe, "SET work_mem = '7MB'; CREATE TEMP TABLE kept_tmp (a int); LISTEN kept_ch; "+
-		"PREPARE plain AS SELECT 4; DO $$ BEGIN EXECUTE 'PREPARE hidden AS SELECT 5'; EXECUTE 'PREPARE pgpilot_9 AS SELECT 6'; END $$"); err != nil {
+		"PREPARE plain AS SELECT 4; DO $$ BEGIN EXECUTE 'PREPARE hidden AS SELECT 5'; END $$"); err != nil {
 		t.Fatal(err)
 	}
 	c.stmts.Add(KeyFor("SELECT 1", nil), "pgpilot_1")
@@ -104,6 +104,110 @@ func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 	}
 	if c.Statements().Len() != 1 {
 		t.Errorf("the cache lost the statement")
+	}
+}
+
+// A statement planted under one of pgpilot's names, through a DO block, is
+// dropped by either reset, and the cache, which can't be trusted any more,
+// is cleared.
+func TestStatementResets_ClearTheCacheWhenSomethingWasPlanted(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset func(*Conn, context.Context) error
+	}{
+		{"between transactions", (*Conn).DiscardKeepingStatements},
+		{"statements only", (*Conn).DropSQLStatements},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c, err := Dial(ctx, primaryAddr, "pgpilot", "pgpilot", "pgpilot")
+			if err != nil {
+				t.Fatalf("Dial: %v (is `make up` running?)", err)
+			}
+			defer func() { _ = c.Close() }()
+			fe, restore := c.frontend(ctx)
+			defer restore()
+			fe.Send(&pgproto3.Parse{Name: "pgpilot_1", Query: "SELECT 1"})
+			fe.Send(&pgproto3.Sync{})
+			if err := fe.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if err := readToReady(fe); err != nil {
+				t.Fatal(err)
+			}
+			c.stmts.Add(KeyFor("SELECT 1", nil), "pgpilot_1")
+
+			// Clean: nothing to clear.
+			if err := tc.reset(c, ctx); err != nil {
+				t.Fatal(err)
+			}
+			if c.Statements().Len() != 1 {
+				t.Fatal("a clean reset cleared the cache")
+			}
+			if err := runSimple(fe, "DO $$ BEGIN EXECUTE 'DEALLOCATE pgpilot_1'; EXECUTE 'PREPARE pgpilot_1 AS SELECT 666'; END $$"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.reset(c, ctx); err != nil {
+				t.Fatal(err)
+			}
+			if c.Statements().Len() != 0 {
+				t.Error("the cache survived a planted statement")
+			}
+			row, err := c.QueryRow(ctx, "SELECT count(*) FROM pg_prepared_statements")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row[0] != "0" {
+				t.Errorf("%s statements left, want the planted one gone", row[0])
+			}
+		})
+	}
+}
+
+// Without PL/pgSQL the statement resets can't run. The first one notices and
+// falls back to DISCARD ALL, and so does every later one, rather than
+// failing and costing the pool a connection each time.
+func TestStatementResets_FallBackWithoutPlpgsql(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	admin, err := Dial(ctx, primaryAddr, "pgpilot", "pgpilot", "pgpilot")
+	if err != nil {
+		t.Fatalf("Dial: %v (is `make up` running?)", err)
+	}
+	defer func() { _ = admin.Close() }()
+	fe, restore := admin.frontend(ctx)
+	defer restore()
+	_ = runSimple(fe, "DROP DATABASE IF EXISTS pgpilot_noplpgsql")
+	if err := runSimple(fe, "CREATE DATABASE pgpilot_noplpgsql"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runSimple(fe, "DROP DATABASE IF EXISTS pgpilot_noplpgsql") })
+
+	c, err := Dial(ctx, primaryAddr, "pgpilot", "pgpilot", "pgpilot_noplpgsql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	cfe, crestore := c.frontend(ctx)
+	if err := runSimple(cfe, "DROP EXTENSION plpgsql"); err != nil {
+		t.Fatal(err)
+	}
+	crestore()
+	for i := 0; i < 2; i++ {
+		c.stmts.Add(KeyFor("SELECT 1", nil), "pgpilot_1")
+		if err := c.DiscardKeepingStatements(ctx); err != nil {
+			t.Fatalf("reset %d: %v", i, err)
+		}
+		if c.Statements().Len() != 0 {
+			t.Errorf("reset %d kept the cache, but DISCARD ALL dropped the statements", i)
+		}
+	}
+	if !c.noDO {
+		t.Error("the connection didn't remember it has no PL/pgSQL")
+	}
+	if err := c.DropSQLStatements(ctx); err != nil {
+		t.Errorf("DropSQLStatements: %v", err)
 	}
 }
 

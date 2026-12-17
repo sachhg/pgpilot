@@ -48,6 +48,7 @@ type fakePG struct {
 	mu     sync.Mutex
 	nextID int      // connection counter, for row tags
 	execs  []string // every statement run, in order
+	resets int      // statement resets run (between transactions or after something opaque)
 	conns  map[net.Conn]bool
 	state  map[string]*fakeConn // by connection id
 	wg     sync.WaitGroup
@@ -384,7 +385,8 @@ func (fc *fakeConn) fail(code, message string, extended bool) {
 func (fc *fakeConn) run(sql string, extended bool) {
 	f, be := fc.f, fc.be
 	upper := strings.ToUpper(strings.TrimSpace(sql))
-	if upper != "SELECT PG_CURRENT_WAL_LSN()" && upper != "DISCARD ALL" && upper != "ROLLBACK" && !strings.HasPrefix(upper, "CLOSE ALL;") {
+	reset := strings.HasPrefix(upper, "SELECT PG_CATALOG.COUNT(*) FROM PG_CATALOG.PG_PREPARED_STATEMENTS")
+	if upper != "SELECT PG_CURRENT_WAL_LSN()" && upper != "DISCARD ALL" && upper != "ROLLBACK" && !reset {
 		f.record(sql)
 	}
 	switch {
@@ -400,9 +402,20 @@ func (fc *fakeConn) run(sql string, extended bool) {
 		f.mu.Unlock()
 		fc.portals = map[string]string{}
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte(upper)})
-	case strings.HasPrefix(upper, "CLOSE ALL;"):
-		// The reset that keeps pgpilot's shared prepared statements and
-		// deallocates the rest.
+	case reset:
+		// One of pgpilot's statement resets. The fake has no SQL PREPARE, so
+		// nothing is ever planted. The one between transactions keeps
+		// pgpilot's shared prepared statements and deallocates the rest.
+		be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("count"), DataTypeOID: 20}}})
+		be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("0")}})
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		f.mu.Lock()
+		f.resets++
+		f.mu.Unlock()
+		if !strings.Contains(upper, "CLOSE ALL;") {
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DO")})
+			return
+		}
 		fc.portals = map[string]string{}
 		f.mu.Lock()
 		for name := range fc.stmts {
