@@ -6,11 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"net/http/httptest"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,8 +22,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 
+	"github.com/sachhg/pgpilot/internal/backend"
 	"github.com/sachhg/pgpilot/internal/config"
 	"github.com/sachhg/pgpilot/internal/metrics"
+	"github.com/sachhg/pgpilot/internal/proxy"
 )
 
 // replicaOnlySlowRead runs for ages on a replica and returns at once on the
@@ -207,4 +213,90 @@ func scrapeText(t *testing.T, m *metrics.Metrics) string {
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
 	return rec.Body.String()
+}
+
+// A client flooding cancels for its own session gets at most about one
+// forward per query it runs, and none while it's idle, so it can't make
+// Postgres fork a cancel process for each one.
+func TestCancel_FloodIsBounded(t *testing.T) {
+	requireCluster(t)
+	m := metrics.New()
+	port := startProxyWithMetrics(t, config.ModeSession, m)
+	a := connectCancelling(t, port)
+	checkClean(t, a)
+	aPg := a.PgConn()
+	forwards := func() float64 { return scrapeCounter(t, m, "pgpilot_cancel_requests_forwarded_total") }
+
+	flood := func(d time.Duration, during func()) int64 {
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		var sent atomic.Int64
+		for range 32 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					_ = aPg.CancelRequest(context.Background())
+					sent.Add(1)
+				}
+			}()
+		}
+		end := time.Now().Add(d)
+		for time.Now().Before(end) {
+			during()
+		}
+		close(stop)
+		wg.Wait()
+		return sent.Load()
+	}
+
+	// Idle: nothing to cancel, so nothing goes to the backend.
+	sent := flood(2*time.Second, func() { time.Sleep(10 * time.Millisecond) })
+	if got := forwards(); got != 0 {
+		t.Fatalf("%d cancels for an idle session forwarded %v times", sent, got)
+	}
+	if got := scrapeCounter(t, m, `pgpilot_cancel_requests_dropped_total{reason="idle"}`); got == 0 {
+		t.Fatal("no idle drops counted")
+	}
+
+	// Busy: each query can be cancelled, but only a few times at most.
+	queries := 0
+	sent = flood(2*time.Second, func() {
+		queries++
+		_, _ = a.Exec(context.Background(), "SELECT pg_sleep(0.05)")
+	})
+	got := forwards()
+	t.Logf("%d cancels during %d queries: %v forwarded", sent, queries, got)
+	if got == 0 || got > float64(3*queries+3) {
+		t.Fatalf("%d cancels during %d queries forwarded %v times, want between 1 and %d", sent, queries, got, 3*queries+3)
+	}
+}
+
+// startProxyWithMetrics is startProxy with the proxy's metrics in m.
+func startProxyWithMetrics(t *testing.T, mode string, m *metrics.Metrics) int {
+	t.Helper()
+	cfg := &config.Config{Listen: "0.0.0.0:0", Primary: primaryHostPort,
+		Users: []config.User{{Name: pgUser, Password: pgPass}}, Pool: config.Pool{Mode: mode}}
+	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass}, backendDialer(t),
+		backend.PoolConfig{MaxSize: 2, AcquireTimeout: 5 * time.Second, IdleTimeout: time.Minute})
+	t.Cleanup(mgr.Close)
+	srv, err := proxy.New(proxy.Config{ListenAddr: cfg.Listen, Users: cfg, Manager: mgr, Metrics: m,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = srv.Serve(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return addr.(*net.TCPAddr).Port
 }
