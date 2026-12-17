@@ -397,9 +397,9 @@ func TestExtended_TransactionModeKeepsSessionState(t *testing.T) {
 // between client, proxy and backend: the backend streams a big result the
 // client never reads, while the client sends a message too big for the
 // buffers. When the client then disconnects, the proxy has to let go of the
-// backend instead of staying blocked writing to it. With a pool of one, the
-// next client only gets a backend if it did, and startProxy's cleanup fails
-// the test if Serve can't shut down. That covers a Flush stream and a session
+// backend instead of staying blocked writing to it. With a pool of one, a new
+// client only gets a backend once it did, and startProxy's cleanup fails the
+// test if Serve can't shut down. That covers a Flush stream and a session
 // pinned by a named statement.
 func TestExtended_SessionUnwindsWhenClientLeavesMidFlood(t *testing.T) {
 	compose := requireCluster(t)
@@ -438,10 +438,24 @@ func TestExtended_SessionUnwindsWhenClientLeavesMidFlood(t *testing.T) {
 			_, _ = raw.Write(big) // stalls partway once the proxy stops reading
 			_ = raw.Close()
 
-			next := connectPgx(t, port, pgx.QueryExecModeExec)
-			var one int
-			if err := next.QueryRow(ctx, "SELECT $1::int", 1).Scan(&one); err != nil {
-				t.Fatalf("next client on a pool of one: %v", err)
+			// Nothing reads the client any more, so the proxy learns it's gone
+			// when a write to it fails, which can take the kernel a few seconds.
+			// Before the fix the backend was never freed.
+			connStr := fmt.Sprintf("host=127.0.0.1 port=%d user=%s password=%s dbname=%s sslmode=disable", port, pgUser, pgPass, pgDB)
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				next, err := pgx.Connect(ctx, connStr)
+				if err == nil {
+					var one int
+					err = next.QueryRow(ctx, "SELECT $1::int", 1).Scan(&one)
+					_ = next.Close(ctx)
+					if err == nil {
+						return
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the backend is still held 30s after its client left: %v", err)
+				}
 			}
 		})
 	}
