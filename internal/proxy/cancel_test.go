@@ -225,13 +225,14 @@ func TestCancelKeys_WrongSecretOrPID(t *testing.T) {
 
 func TestCancelSlot_LetGoWaitsForForwards(t *testing.T) {
 	slot := newCancelSlot()
-	if _, _, ok := slot.begin(); ok {
-		t.Fatal("begin found a backend before any hold")
+	if _, _, why := slot.begin(); why != metrics.DropNotHeld {
+		t.Fatalf("begin before any hold: %q, want not_held", why)
 	}
 	slot.hold("a", &backend.Conn{})
-	target, gen, ok := slot.begin()
-	if !ok || target.addr != "a" {
-		t.Fatalf("begin = %+v, %v; want the held backend", target, ok)
+	slot.busy()
+	target, gen, why := slot.begin()
+	if why != "" || target.addr != "a" {
+		t.Fatalf("begin = %+v, %q; want the held backend", target, why)
 	}
 	released := make(chan bool, 1)
 	go func() { released <- slot.letGo() }()
@@ -240,7 +241,7 @@ func TestCancelSlot_LetGoWaitsForForwards(t *testing.T) {
 		t.Fatal("letGo returned while a forward was under way")
 	case <-time.After(50 * time.Millisecond):
 	}
-	if _, _, ok := slot.begin(); ok {
+	if _, _, why := slot.begin(); why == "" {
 		t.Fatal("begin found a backend while letGo was waiting")
 	}
 	slot.end(gen, false)
@@ -252,6 +253,7 @@ func TestCancelSlot_LetGoWaitsForForwards(t *testing.T) {
 func TestCancelSlot_UnconfirmedForwardTaintsTheConnection(t *testing.T) {
 	slot := newCancelSlot()
 	slot.hold("a", &backend.Conn{})
+	slot.busy()
 	_, gen, _ := slot.begin()
 	slot.end(gen, true)
 	if slot.letGo() {
@@ -268,12 +270,78 @@ func TestCancelSlot_UnconfirmedForwardTaintsTheConnection(t *testing.T) {
 	// A forward to a connection that was closed (forget) and replaced
 	// doesn't taint the new one when it ends late.
 	slot.hold("c", &backend.Conn{})
+	slot.busy()
 	_, old, _ := slot.begin()
 	slot.forget()
 	slot.hold("d", &backend.Conn{})
 	slot.end(old, true)
 	if !slot.letGo() {
 		t.Fatal("a late forward to a closed connection tainted the next one")
+	}
+}
+
+// One forward per session at a time, and none to a backend with nothing
+// to cancel.
+func TestCancelSlot_OneForwardAndNoneWhenIdle(t *testing.T) {
+	slot := newCancelSlot()
+	slot.hold("a", &backend.Conn{})
+	if _, _, why := slot.begin(); why != metrics.DropIdle {
+		t.Fatalf("begin on a fresh connection: %q, want idle", why)
+	}
+	slot.busy()
+	_, gen, why := slot.begin()
+	if why != "" {
+		t.Fatalf("begin on a busy connection: %q", why)
+	}
+	if _, _, why := slot.begin(); why != metrics.DropInFlight {
+		t.Fatalf("second begin: %q, want already_in_flight", why)
+	}
+	slot.end(gen, false)
+	if _, gen, why := slot.begin(); why != "" {
+		t.Fatalf("begin after the first ended: %q", why)
+	} else {
+		slot.end(gen, false)
+	}
+	slot.idle()
+	if _, _, why := slot.begin(); why != metrics.DropIdle {
+		t.Fatalf("begin after idle: %q, want idle", why)
+	}
+}
+
+// The counting a pass-through relay does: Query, Sync and FunctionCall each
+// get a ReadyForQuery, and anything after the last of them leaves the
+// backend busy.
+func TestCancelSlot_CountsMessagesAndReadyForQuery(t *testing.T) {
+	slot := newCancelSlot()
+	slot.hold("a", &backend.Conn{})
+	isIdle := func() bool {
+		_, gen, why := slot.begin()
+		if why == "" {
+			slot.end(gen, false)
+		}
+		return why == metrics.DropIdle
+	}
+	steps := []struct {
+		do   func()
+		idle bool
+	}{
+		{func() { slot.sent('Q'); slot.sent('Q') }, false}, // two pipelined queries
+		{slot.ready, false},
+		{slot.ready, true},
+		{func() { slot.sent('P'); slot.sent('B'); slot.sent('E'); slot.sent('H') }, false}, // Flush, no Sync
+		{func() { slot.sent('S') }, false},
+		{slot.ready, true},
+		{func() { slot.sent('S'); slot.sent('P') }, false}, // a Parse after the Sync
+		{slot.ready, false},
+		{slot.ready, false}, // a stray ReadyForQuery can't make it idle
+		{func() { slot.sent('F') }, false},
+		{slot.ready, true},
+	}
+	for i, st := range steps {
+		st.do()
+		if got := isIdle(); got != st.idle {
+			t.Fatalf("step %d: idle = %v, want %v", i, got, st.idle)
+		}
 	}
 }
 
@@ -589,6 +657,8 @@ func TestCancel_ForwardTimesOut(t *testing.T) {
 	_, before := c.servedOn("SELECT 1")
 
 	fc.primary.hangCancels.Store(true)
+	c.send(&pgproto3.Query{String: "SELECT pg_sleep(1)"})
+	sleeping(t, fc.primary)
 	start := time.Now()
 	sendCancel(t, fc.addr, c.pid, c.key)
 	if took := time.Since(start); took > 3*time.Second {
@@ -596,6 +666,9 @@ func TestCancel_ForwardTimesOut(t *testing.T) {
 	}
 	if got := metricValue(t, fc.metrics, "pgpilot_cancel_forward_errors_total"); got != 1 {
 		t.Fatalf("forward errors = %v, want 1", got)
+	}
+	if r := c.untilReady(); r.err != nil {
+		t.Fatalf("the sleep the cancel never reached failed: %s", r.err.Message)
 	}
 	fc.primary.hangCancels.Store(false)
 
@@ -606,13 +679,55 @@ func TestCancel_ForwardTimesOut(t *testing.T) {
 	}
 }
 
+// sleepingConns counts the pg_sleeps running on f.
+func sleepingConns(f *fakePG) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, fc := range f.state {
+		if fc.sleeping != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// startSleeps has each client start a pg_sleep of secs and waits until all
+// of them run.
+func startSleeps(t *testing.T, f *fakePG, secs string, clients ...*fakeClient) {
+	t.Helper()
+	for _, c := range clients {
+		c.send(&pgproto3.Query{String: "SELECT pg_sleep(" + secs + ")"})
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for sleepingConns(f) < len(clients) {
+		if time.Now().After(deadline) {
+			t.Fatal("the sleeps never all started")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// waitOpen waits until n connections are open to f.
+func waitOpen(t *testing.T, f *fakePG, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for openConns(f) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connections open to %s, want %d", openConns(f), f.name, n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 // Past maxCancelForwards at once, cancels are dropped rather than queued.
 func TestCancel_BoundedForwards(t *testing.T) {
 	defer func(n int, d time.Duration) { maxCancelForwards, cancelForwardTimeout = n, d }(maxCancelForwards, cancelForwardTimeout)
 	maxCancelForwards, cancelForwardTimeout = 1, time.Second
 
-	fc := startFakeModeProxy(t, config.ModeSession, 1)
-	c := fc.connect(t)
+	fc := startFakeModeProxy(t, config.ModeSession, 2)
+	a, b := fc.connect(t), fc.connect(t)
+	startSleeps(t, fc.primary, "2", a, b)
 	fc.primary.hangCancels.Store(true)
 	first := make(chan error, 1)
 	go func() {
@@ -621,22 +736,78 @@ func TestCancel_BoundedForwards(t *testing.T) {
 			first <- err
 			return
 		}
-		first <- tryCancel(conn, c.pid, c.key)
+		first <- tryCancel(conn, a.pid, a.key)
 	}()
-	deadline := time.Now().Add(3 * time.Second)
-	for openConns(fc.primary) < 2 { // the session's, and the hung cancel
-		if time.Now().After(deadline) {
-			t.Fatal("the first cancel never started")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	sendCancel(t, fc.addr, c.pid, c.key)
+	waitOpen(t, fc.primary, 3) // two sessions and a's hung cancel
+	sendCancel(t, fc.addr, b.pid, b.key)
 	if got := dropped(t, fc.metrics, metrics.DropOverloaded); got != 1 {
 		t.Fatalf("overloaded drops = %v, want 1", got)
 	}
 	if err := <-first; err != nil {
 		t.Fatal(err)
 	}
+	a.untilReady()
+	b.untilReady()
+}
+
+// A client hammering cancels at an idle session sends nothing to the
+// backend: Postgres would throw every one of them away, and each would cost
+// it a process.
+func TestCancel_IdleSessionForwardsNothing(t *testing.T) {
+	fc := startFakeModeProxy(t, config.ModeSession, 1)
+	a := fc.connect(t)
+	for range 200 {
+		sendCancel(t, fc.addr, a.pid, a.key)
+	}
+	if n := len(fc.primary.cancelsSeen()); n != 0 {
+		t.Fatalf("200 cancels for an idle session reached the backend %d times", n)
+	}
+	if got := dropped(t, fc.metrics, metrics.DropIdle); got != 200 {
+		t.Fatalf("idle drops = %v, want 200", got)
+	}
+	// And a query between cancels makes the next one count again.
+	cancelSleep(t, fc, a, "SELECT pg_sleep(10)", fc.primary)
+}
+
+// One session's cancels take at most one forward at a time, so a slow
+// backend can't let one client use up every forward and starve the others.
+func TestCancel_OneSessionCantStarveOthers(t *testing.T) {
+	defer func(d time.Duration) { cancelForwardTimeout = d }(cancelForwardTimeout)
+	cancelForwardTimeout = time.Second
+
+	fc := startFakeModeProxy(t, config.ModeSession, 2)
+	a, b := fc.connect(t), fc.connect(t)
+	startSleeps(t, fc.primary, "3", a, b)
+	fc.primary.hangCancels.Store(true)
+
+	var wg sync.WaitGroup
+	for range maxCancelForwards {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if conn, err := net.Dial("tcp", fc.addr); err == nil {
+				_ = tryCancel(conn, a.pid, a.key)
+			}
+		}()
+	}
+	waitOpen(t, fc.primary, 3) // two sessions and a's one forward
+	time.Sleep(50 * time.Millisecond)
+	if n := openConns(fc.primary); n != 3 {
+		t.Fatalf("%d connections open to the backend, want the two sessions and one forward", n)
+	}
+	sendCancel(t, fc.addr, b.pid, b.key)
+	wg.Wait()
+	if got := dropped(t, fc.metrics, metrics.DropOverloaded); got != 0 {
+		t.Fatalf("b's cancel was dropped as overloaded")
+	}
+	if got := dropped(t, fc.metrics, metrics.DropInFlight); got != float64(maxCancelForwards-1) {
+		t.Fatalf("already_in_flight drops = %v, want %d", got, maxCancelForwards-1)
+	}
+	if got := metricValue(t, fc.metrics, "pgpilot_cancel_forward_errors_total"); got != 2 {
+		t.Fatalf("forward errors = %v, want a's one and b's one", got)
+	}
+	a.untilReady()
+	b.untilReady()
 }
 
 // openConns counts the connections open to f.
@@ -720,6 +891,17 @@ func TestCancel_ReachesATLSBackendOverTLS(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	pid, key := startupKeyed(t, conn)
+	// The fake answers pg_sleep after a pause, so there's a query to cancel.
+	if _, err := conn.Write(wire(t, &pgproto3.Query{String: "SELECT pg_sleep(1)"})); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(be.Queries()) == 0 || be.Queries()[len(be.Queries())-1] != "SELECT pg_sleep(1)" {
+		if time.Now().After(deadline) {
+			t.Fatal("the backend never got the query")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	sendCancel(t, addr, pid, key)
 	got := be.Cancels()
 	if len(got) != 1 || got[0] != (pgtest.Cancel{TLS: true, PID: pgtest.PID, Key: pgtest.SecretKey}) {
@@ -807,5 +989,33 @@ func TestCancel_ClientTLSAndCleartextUnderRequire(t *testing.T) {
 	}
 	if !strings.Contains(p.logs.String(), `msg="cancel request forwarded"`) {
 		t.Errorf("no forward logged:\n%s", p.logs.String())
+	}
+}
+
+// A cancel connection isn't a session: it doesn't log one or count in the
+// session metrics. The cancel metrics count it.
+func TestCancel_ConnectionsAreNotSessions(t *testing.T) {
+	f := newTLSFixture(t)
+	p := startTLSProxy(t, f.server(t, false, "").Config(), config.TLSAllow, config.ModeSession)
+	conn := dialProxy(t, p.addr)
+	pid, key := startupKeyed(t, conn)
+	for range 3 {
+		sendCancel(t, p.addr, pid, key)
+	}
+	if got := metricValue(t, p.metrics, "pgpilot_sessions_opened_total"); got != 1 {
+		t.Errorf("sessions_opened_total = %v, want 1", got)
+	}
+	if got := metricValue(t, p.metrics, "pgpilot_sessions_active"); got != 1 {
+		t.Errorf("sessions_active = %v, want 1", got)
+	}
+	if got := metricValue(t, p.metrics, "pgpilot_cancel_requests_total"); got != 3 {
+		t.Errorf("cancel_requests_total = %v, want 3", got)
+	}
+	logs := p.logs.String()
+	if n := strings.Count(logs, `msg="session opened"`); n != 1 {
+		t.Errorf("%d sessions logged as opened, want 1:\n%s", n, logs)
+	}
+	if strings.Contains(logs, `msg="session closed"`) || strings.Contains(logs, "connection closed") {
+		t.Errorf("a cancel connection was logged as closing:\n%s", logs)
 	}
 }

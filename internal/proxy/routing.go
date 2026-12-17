@@ -349,6 +349,9 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 // names are still rewritten, since the session's statements live under
 // pgpilot's names on the backend.
 func (s *session) pin(ctx context.Context, st *routeState, rw *rewriter, pending []segment) {
+	// The continuous relay doesn't track when the backend is idle, so every
+	// cancel goes through from here on, one at a time.
+	s.cancel.busy()
 	// From here messages go out as they arrive, and nothing is shared: the
 	// session pinned because it changed its connection's state.
 	rw.hoist, rw.shared, rw.noShared, rw.used = false, false, true, nil
@@ -407,6 +410,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	}
 	rw.payload = nil
 	rw.commit()
+	s.cancel.busy() // before the rest of the request goes out
 	if w.writes && st.heldAddr == primary {
 		st.wroteThisTx = true
 	}
@@ -474,6 +478,8 @@ func (s *session) exchange(ctx context.Context, conn net.Conn, rest []segment, t
 // settle decides what happens to the held backend once a request's reply has
 // been relayed, and reports whether the session is over (because it pinned).
 func (s *session) settle(ctx context.Context, st *routeState, status protocol.TxStatus, breaks bool, rw *rewriter) (done bool) {
+	// The request's last ReadyForQuery is in, so the backend is idle.
+	s.cancel.idle()
 	st.status = status
 	if status == protocol.StatusIdle {
 		st.ctxChanged = false

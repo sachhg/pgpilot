@@ -92,6 +92,7 @@ type Server struct {
 	mu      sync.Mutex
 	conns   []*Conn
 	cancels []Cancel
+	queries []string
 	open    []net.Conn
 }
 
@@ -146,6 +147,13 @@ func (s *Server) Cancels() []Cancel {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]Cancel(nil), s.cancels...)
+}
+
+// Queries returns the simple queries the server has got so far.
+func (s *Server) Queries() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.queries...)
 }
 
 // Close stops the server and drops every connection.
@@ -280,6 +288,13 @@ func (s *Server) session(conn net.Conn, info *Conn, params []byte) error {
 		}
 		switch m := msg.(type) {
 		case *pgproto3.Query:
+			s.mu.Lock()
+			s.queries = append(s.queries, m.String)
+			s.mu.Unlock()
+			if strings.Contains(m.String, "pg_sleep") {
+				// Long enough for a test to cancel it. Cancels don't stop it.
+				time.Sleep(300 * time.Millisecond)
+			}
 			switch {
 			case strings.TrimSpace(m.String) == ";":
 				be.Send(&pgproto3.EmptyQueryResponse{})

@@ -52,6 +52,11 @@ const (
 	// DropNotHeld: the session holds no backend right now, so nothing of its
 	// is running (transaction pooling between transactions, say).
 	DropNotHeld = "not_held"
+	// DropIdle: the session's backend is at ReadyForQuery with nothing sent
+	// since, so there's nothing to cancel and Postgres would ignore it.
+	DropIdle = "idle"
+	// DropInFlight: a cancel for the same session is already on its way.
+	DropInFlight = "already_in_flight"
 	// DropOverloaded: too many cancels were being forwarded already.
 	DropOverloaded = "overloaded"
 )
@@ -138,7 +143,7 @@ func New() *Metrics {
 		}),
 		cancelsDropped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "cancel_requests_dropped_total",
-			Help: "CancelRequests that went nowhere, by reason: unknown_key (no session has that key), not_held (the session held no backend), overloaded (too many forwards at once).",
+			Help: "CancelRequests that went nowhere, by reason: unknown_key (no session has that key), not_held (the session held no backend), idle (its backend had nothing running), already_in_flight (a cancel for the session was already on its way), overloaded (too many forwards at once).",
 		}, []string{"reason"}),
 		cancelErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace, Name: "cancel_forward_errors_total",

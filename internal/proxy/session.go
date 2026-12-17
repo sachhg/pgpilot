@@ -317,7 +317,7 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 		if rw != nil {
 			terminated, feErr = relayFrontendRewritten(backendConn, s.in, rw)
 		} else {
-			terminated, feErr = relayFrontend(backendConn, s.in)
+			terminated, feErr = relayFrontend(backendConn, s.in, s.cancel.sent)
 		}
 	}
 
@@ -487,6 +487,7 @@ func (s *session) dispatchRead(ctx context.Context, user, database string, build
 			// Recorded before the request goes out, and again for each
 			// backend tried, so a cancel follows the read wherever it lands.
 			s.cancel.hold(target, conn)
+			s.cancel.busy()
 			// The request depends on what the connection already has, so it's
 			// rebuilt for each one tried.
 			rw = build(conn, true)
@@ -564,9 +565,11 @@ func (s *session) finishBackendAt(user, database, addr string, be *backend.Conn,
 	s.manager.ReleaseAt(user, database, addr, be)
 }
 
-// trackBackend updates the session's transaction status from ReadyForQuery.
+// trackBackend updates the session's transaction status from ReadyForQuery,
+// and tells the cancel slot the backend answered.
 func (s *session) trackBackend(msgType byte, body []byte) error {
 	if msgType == protocol.MsgReadyForQuery {
+		s.cancel.ready()
 		if st, ok := protocol.ParseReadyForQuery(body); ok && s.tracker.Update(st) {
 			s.log.Debug("transaction status", "status", st.String())
 		}
@@ -677,8 +680,9 @@ func relayFrontendRewritten(dst io.Writer, src *bufio.Reader, rw *rewriter) (ter
 
 // relayFrontend forwards frontend messages from src to dst until the client
 // sends Terminate (which is not forwarded, so the backend can be reused) or the
-// connection ends. It reports whether the client terminated cleanly.
-func relayFrontend(dst io.Writer, src io.Reader) (terminated bool, err error) {
+// connection ends. It reports whether the client terminated cleanly. sent, if
+// set, hears the type of each message before it's written.
+func relayFrontend(dst io.Writer, src io.Reader, sent func(byte)) (terminated bool, err error) {
 	var header [5]byte
 	for {
 		if _, err := io.ReadFull(src, header[:]); err != nil {
@@ -693,6 +697,9 @@ func relayFrontend(dst io.Writer, src io.Reader) (terminated bool, err error) {
 		length := binary.BigEndian.Uint32(header[1:5])
 		if length < 4 {
 			return false, fmt.Errorf("proxy: frontend message length %d below minimum", length)
+		}
+		if sent != nil {
+			sent(header[0])
 		}
 		if _, err := dst.Write(header[:]); err != nil {
 			return false, err
