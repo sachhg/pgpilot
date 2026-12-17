@@ -34,8 +34,14 @@ const (
 	// ReasonPinned: a statement served by the session's already-pinned backend
 	// (an open transaction, or a session-state statement).
 	ReasonPinned = "pinned"
-	// ReasonExtended: the extended query protocol, pinned to the primary.
+	// ReasonExtended: an extended-protocol batch routing can't handle (a named
+	// prepared statement or portal, a FunctionCall, an unknown message), which
+	// pins the session to the primary.
 	ReasonExtended = "extended"
+	// ReasonFlush: an extended-protocol batch that hit Flush before Sync. The
+	// client wants output before the batch is complete, so routing can't see
+	// what the rest will do and sends it to the primary.
+	ReasonFlush = "flush"
 )
 
 // Metrics holds pgpilot's event instruments and the registry they live on.
@@ -82,7 +88,7 @@ func New() *Metrics {
 		}),
 		queryLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Name: "query_duration_seconds",
-			Help: "Simple-query round-trip latency, from dispatch to ReadyForQuery.",
+			Help: "Round-trip latency of a routed query or extended-protocol batch, from dispatch to ReadyForQuery.",
 			// ~0.5ms to ~16s, so p50/p95/p99 resolve across cheap and heavy reads.
 			Buckets: prometheus.ExponentialBuckets(0.0005, 2, 16),
 		}, []string{"target"}),
@@ -136,8 +142,8 @@ func (m *Metrics) ReadFailover() {
 	m.readFailovers.Inc()
 }
 
-// ObserveQueryLatency records a simple query's round-trip latency in seconds
-// against the target that served it.
+// ObserveQueryLatency records the round-trip latency in seconds of a routed
+// query or batch against the target that served it.
 func (m *Metrics) ObserveQueryLatency(target string, seconds float64) {
 	m.queryLatency.WithLabelValues(target).Observe(seconds)
 }

@@ -24,6 +24,10 @@ func DecodeFrontend(msgType byte, body []byte) (pgproto3.FrontendMessage, error)
 		msg = &pgproto3.Execute{}
 	case MsgSync:
 		msg = &pgproto3.Sync{}
+	case MsgClose:
+		msg = &pgproto3.Close{}
+	case MsgFlush:
+		msg = &pgproto3.Flush{}
 	case MsgTerminate:
 		msg = &pgproto3.Terminate{}
 	default:

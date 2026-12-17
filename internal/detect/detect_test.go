@@ -33,6 +33,24 @@ func TestBreaksTxPooling(t *testing.T) {
 		{"prepare", "PREPARE p AS SELECT $1", detect.FeaturePreparedStatement},
 		{"unparseable", "SELCT 1 FRM", detect.FeatureUnparseable},
 
+		{"set_config local", "SELECT set_config('app.tenant', 'a', true)", ""},
+		{"set_config local by cast", "SELECT set_config('app.tenant', 'a', 'true'::boolean)", ""},
+		{"xact advisory lock", "SELECT pg_advisory_xact_lock(1)", ""},
+		{"plain cursor", "DECLARE c CURSOR FOR SELECT 1", ""},
+		{"create table as", "CREATE TABLE x AS SELECT 1", ""},
+
+		{"set_config session", "SELECT set_config('app.tenant', 'a', false)", detect.FeatureSessionGUC},
+		{"set_config parameter", "SELECT set_config('app.tenant', $1, $2)", detect.FeatureSessionGUC},
+		{"set_config qualified, nested", "SELECT * FROM t WHERE x = (SELECT pg_catalog.set_config('a', $1, false))", detect.FeatureSessionGUC},
+		{"advisory lock", "SELECT pg_advisory_lock($1)", detect.FeatureAdvisoryLock},
+		{"advisory lock shared", "SELECT pg_advisory_lock_shared(1, 2)", detect.FeatureAdvisoryLock},
+		{"try advisory lock", "SELECT pg_try_advisory_lock(1)", detect.FeatureAdvisoryLock},
+		{"try advisory lock shared", "SELECT pg_try_advisory_lock_shared(1)", detect.FeatureAdvisoryLock},
+		{"advisory lock in a write", "INSERT INTO t SELECT pg_advisory_lock(1)", detect.FeatureAdvisoryLock},
+		{"temp create table as", "CREATE TEMP TABLE x AS SELECT 1", detect.FeatureTempTable},
+		{"select into temp", "SELECT 1 INTO TEMP x", detect.FeatureTempTable},
+		{"hold cursor", "DECLARE c CURSOR WITH HOLD FOR SELECT 1", detect.FeatureHoldCursor},
+
 		{"breaking in a multi-statement", "SELECT 1; SET search_path = x", detect.FeatureSessionGUC},
 		{"safe multi-statement", "SELECT 1; SELECT 2", ""},
 	}

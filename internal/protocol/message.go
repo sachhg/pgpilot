@@ -26,6 +26,11 @@ const (
 	MsgExecute   = 'E'
 	MsgSync      = 'S'
 	MsgTerminate = 'X'
+	MsgClose     = 'C'
+	MsgFlush     = 'H'
+	// MsgFunctionCall is the legacy fast-path function call. pgpilot never
+	// routes it; it only needs to recognize it.
+	MsgFunctionCall = 'F'
 )
 
 // Backend (server -> client) message type bytes. A type byte's meaning depends
@@ -38,6 +43,12 @@ const (
 	MsgErrorResponse   = 'E'
 	MsgRowDescription  = 'T'
 	MsgDataRow         = 'D'
+	MsgParseComplete   = '1'
+	// MsgCopyInResponse and MsgCopyBothResponse mean the backend now expects
+	// CopyData from the client, so a request/response relay has to hand off to
+	// a continuous one.
+	MsgCopyInResponse   = 'G'
+	MsgCopyBothResponse = 'W'
 )
 
 // InspectFunc is called for each relayed message with its type byte and body.

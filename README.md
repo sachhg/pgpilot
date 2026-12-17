@@ -183,6 +183,20 @@ primary). `fencing.mode` selects the trade-off:
 stale value under strict mode. Design in
 [`docs/adr/0008-lsn-fencing.md`](docs/adr/0008-lsn-fencing.md).
 
+The extended query protocol is routed too, for batches that use the unnamed
+statement. Everything up to each Sync is routed as one batch under the same
+rules, and batches a client pipelines stay on one backend so replies come back
+in order. That covers pgx in exec, describe-exec and cache-describe modes,
+node-postgres, and the first executions of a query in pgjdbc and psycopg 3. A
+named prepared statement or portal still pins the session to the primary, and
+that includes pgx's default cache-statement mode and pgjdbc and psycopg 3 once
+a query has run five times. Routing named statements is the next phase. A
+batch that sends Flush before Sync goes to the primary, because the rest of it
+isn't visible yet. A statement that leaves session state behind (a SET or
+set_config, a temp table, a session advisory lock, LISTEN, a WITH HOLD cursor)
+pins the session to the primary even when it only reads. Design in
+[`docs/adr/0013-extended-protocol-routing.md`](docs/adr/0013-extended-protocol-routing.md).
+
 ### Routing policies
 
 Fencing decides which replicas *may* serve a read; `routing.policy` decides which

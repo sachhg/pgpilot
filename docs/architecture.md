@@ -43,8 +43,8 @@ sequenceDiagram
     C->>P: SCRAM proof
     P-->>C: AuthenticationOk, ReadyForQuery
     Note over P: Client authenticated; no backend held yet
-    loop each simple query
-        C->>P: Query
+    loop each simple query or extended batch (up to Sync)
+        C->>P: Query, or Parse/Bind/Execute/Sync
         Note over P: classify, choose target, fence check
         P->>B: acquire pooled conn (SCRAM), forward query
         B-->>P: rows … ReadyForQuery
@@ -63,12 +63,14 @@ until the first query, so an idle client doesn't tie up a backend. Rationale:
 ## Per-query routing
 
 When replicas are configured, each simple query outside a transaction gets
-routed on its own. An explicit transaction, the extended protocol, or a
-session-state statement pins the session to one backend.
+routed on its own, and so does each extended-protocol batch (everything up to a
+Sync). An explicit transaction holds one backend until it ends. A session-state
+statement or a named prepared statement or portal pins the session to one
+backend. [ADR 0013](adr/0013-extended-protocol-routing.md) has the batch rules.
 
 ```mermaid
 flowchart TD
-    Q[Simple query] --> CL{classify}
+    Q[Simple query or<br/>extended batch] --> CL{classify}
     CL -->|write| PRI[Primary]
     CL -->|read| FE{eligible replica?<br/>healthy and past the fence}
     FE -->|yes| POL[Routing policy picks one]
