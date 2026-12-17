@@ -245,7 +245,10 @@ func (s *Server) handle(ctx context.Context, client net.Conn) {
 	}
 	err := sess.serve(ctx)
 	if !sess.opened {
-		if err != nil {
+		switch {
+		case errors.Is(err, errSilentClose):
+			log.Debug("connection closed before startup", "error", err)
+		case err != nil:
 			log.Warn("connection closed before startup", "error", err)
 		}
 		return

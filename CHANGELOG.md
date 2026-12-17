@@ -36,7 +36,8 @@ GHCR.
   connections that close before sending a startup packet (a failed TLS
   handshake, a TCP health check), aren't sessions any more. The same goes for
   `pgpilot_sessions_active` and the "session opened" log line. Dashboards that
-  alert on session rate may see it drop.
+  alert on session rate may see it drop. A connection that closes without
+  sending a byte, like a TCP probe, is logged at debug level only.
 - **`authentication_timeout` is new and defaults to 60s,** like Postgres. A
   client that hasn't finished the TLS handshake, StartupMessage and SCRAM by
   then is dropped. 0.1.0 waited forever.

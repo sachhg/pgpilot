@@ -222,8 +222,9 @@ other than a CancelRequest. The cancel metrics above count the rest.
   similar layer, the window is whatever that layer leaves.
 - Connections that fail before sending a startup packet (a failed TLS
   handshake, a TCP health check) no longer count as sessions either. They're
-  logged as "connection closed before startup", and TLS failures still have
-  their own metric.
+  logged as "connection closed before startup" (at debug level when the
+  client sent nothing at all, a warning otherwise), and TLS failures still
+  have their own metric.
 
 ### Alternatives we turned down
 
