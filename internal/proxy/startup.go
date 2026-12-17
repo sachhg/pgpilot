@@ -30,6 +30,16 @@ func (p startupPacket) isSSLRequest() bool    { return p.code == sslRequestCode 
 func (p startupPacket) isGSSEncRequest() bool { return p.code == gssEncRequestCode }
 func (p startupPacket) isCancelRequest() bool { return p.code == cancelRequestCode }
 
+// major and minor split the protocol version of a StartupMessage.
+func (p startupPacket) major() uint32 { return p.code >> 16 }
+func (p startupPacket) minor() uint32 { return p.code & 0xffff }
+
+// protocolVersion30 is protocol 3.0, the only one pgpilot speaks.
+const protocolVersion30 = 3 << 16
+
+// msgNegotiateProtocolVersion is the type byte of NegotiateProtocolVersion.
+const msgNegotiateProtocolVersion = 'v'
+
 // readStartupPacket reads a single length-prefixed startup-phase message. The
 // four-byte length prefix counts itself; the four bytes after it are either a
 // protocol version (a real StartupMessage or CancelRequest) or one of the

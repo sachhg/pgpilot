@@ -12,6 +12,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -115,9 +117,16 @@ func (s *session) serve(ctx context.Context) error {
 		return s.reject("28000", "pgpilot requires TLS: connect with sslmode=require or stricter")
 	}
 
+	if pkt.major() != 3 {
+		return s.reject("0A000", fmt.Sprintf(
+			"unsupported frontend protocol %d.%d: server supports 3.0 to 3.0", pkt.major(), pkt.minor()))
+	}
 	params, err := parseStartupParams(pkt)
 	if err != nil {
 		return s.reject("08P01", "invalid startup packet")
+	}
+	if err := s.negotiateProtocol(pkt, params); err != nil {
+		return err
 	}
 	user := params["user"]
 	if user == "" {
@@ -747,13 +756,75 @@ func queryString(full []byte) string {
 	return string(full[5 : len(full)-1])
 }
 
-// parseStartupParams decodes the StartupMessage parameters (user, database, ...).
+// parseStartupParams decodes the StartupMessage parameters (user, database,
+// ...). It reads them itself rather than through pgproto3, which only takes
+// protocol 3.0, so a client asking for a newer 3.x can be talked down.
 func parseStartupParams(pkt startupPacket) (map[string]string, error) {
-	var sm pgproto3.StartupMessage
-	if err := sm.Decode(pkt.raw[4:]); err != nil {
-		return nil, err
+	rest := pkt.raw[8:]
+	params := map[string]string{}
+	for {
+		i := bytes.IndexByte(rest, 0)
+		if i < 0 {
+			return nil, errors.New("proxy: startup packet isn't terminated")
+		}
+		if i == 0 {
+			if len(rest) != 1 {
+				return nil, errors.New("proxy: bytes after the end of the startup packet")
+			}
+			return params, nil
+		}
+		name := string(rest[:i])
+		rest = rest[i+1:]
+		j := bytes.IndexByte(rest, 0)
+		if j < 0 {
+			return nil, fmt.Errorf("proxy: startup parameter %q has no value", name)
+		}
+		params[name] = string(rest[:j])
+		rest = rest[j+1:]
 	}
-	return sm.Parameters, nil
+}
+
+// negotiateProtocol does what Postgres does when a client asks for a newer
+// minor version than it speaks, or sends protocol options (names starting
+// with _pq_.) it doesn't know: it sends NegotiateProtocolVersion with 3.0
+// and every such option as unrecognized, and carries on at 3.0. pgpilot
+// knows no options, so it takes them all out of params. libpq 18 with
+// max_protocol_version=3.2 or latest goes on at 3.0 after this.
+func (s *session) negotiateProtocol(pkt startupPacket, params map[string]string) error {
+	var unknown []string
+	for name := range params {
+		if strings.HasPrefix(name, "_pq_.") {
+			unknown = append(unknown, name)
+			delete(params, name)
+		}
+	}
+	if pkt.minor() == 0 && len(unknown) == 0 {
+		return nil
+	}
+	sort.Strings(unknown)
+	s.log.Debug("client asked for a newer protocol; continuing at 3.0",
+		"requested", fmt.Sprintf("%d.%d", pkt.major(), pkt.minor()), "unrecognized", unknown)
+	if _, err := s.client.Write(negotiateProtocolVersion(protocolVersion30, unknown)); err != nil {
+		return fmt.Errorf("send NegotiateProtocolVersion: %w", err)
+	}
+	return nil
+}
+
+// negotiateProtocolVersion encodes a NegotiateProtocolVersion message, which
+// the pgproto3 version pgpilot uses doesn't have. The docs call its first
+// field the newest minor version, but Postgres sends the whole version
+// number there (196608 for 3.0), and libpq reads it that way: a bare 0 is
+// taken as a downgrade to before 3.0 and refused.
+func negotiateProtocolVersion(version uint32, unrecognized []string) []byte {
+	body := binary.BigEndian.AppendUint32(nil, version)
+	body = binary.BigEndian.AppendUint32(body, uint32(len(unrecognized))) //nolint:gosec // G115: a startup packet holds at most a few thousand
+	for _, name := range unrecognized {
+		body = append(body, name...)
+		body = append(body, 0)
+	}
+	out := []byte{msgNegotiateProtocolVersion}
+	out = binary.BigEndian.AppendUint32(out, uint32(len(body)+4)) //nolint:gosec // G115: bounded by the startup packet's size
+	return append(out, body...)
 }
 
 // isClosedConnErr reports whether err is the "use of closed network connection"
