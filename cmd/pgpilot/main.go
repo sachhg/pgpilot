@@ -26,6 +26,7 @@ import (
 	"github.com/sachhg/pgpilot/internal/proxy"
 	"github.com/sachhg/pgpilot/internal/registry"
 	"github.com/sachhg/pgpilot/internal/router"
+	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
 // Build metadata, set at link time with
@@ -69,6 +70,12 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	var clientTLS *tlsconf.Server
+	if cfg.TLS.Mode != config.TLSDisable {
+		if clientTLS, err = tlsconf.NewServer(cfg.TLS.Settings()); err != nil {
+			return err
+		}
+	}
 	users := make(map[string]string, len(cfg.Users))
 	for _, u := range cfg.Users {
 		users[u.Name] = u.Password
@@ -101,7 +108,12 @@ func run(args []string) error {
 		},
 	})
 	reg.Start(ctx, backendsFrom(cfg))
-	go reloadOnHUP(ctx, logger, *configPath, reg)
+
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	rl := &reloader{path: *configPath, log: logger, backends: reg, tls: clientTLS, tlsMode: cfg.TLS.Mode}
+	go rl.run(ctx, hup)
 
 	policy, err := router.New(cfg.Routing.Policy)
 	if err != nil {
@@ -112,7 +124,7 @@ func run(args []string) error {
 	m.EnableStateCollector(stateSource{reg: reg, mgr: mgr})
 	serveObservability(ctx, cfg.Observability, m, logger)
 
-	srv := proxy.New(proxy.Config{
+	pcfg := proxy.Config{
 		ListenAddr: cfg.Listen,
 		Users:      cfg,
 		Manager:    mgr,
@@ -120,13 +132,18 @@ func run(args []string) error {
 		Policy:     policy,
 		Metrics:    m,
 		Logger:     logger,
-	})
+	}
+	if clientTLS != nil {
+		pcfg.TLS = clientTLS.Config()
+	}
+	srv := proxy.New(pcfg)
 	addr, err := srv.Listen()
 	if err != nil {
 		return err
 	}
 	logger.Info("pgpilot listening",
-		"addr", addr.String(), "primary", cfg.Primary, "replicas", len(cfg.Replicas), "version", version)
+		"addr", addr.String(), "primary", cfg.Primary, "replicas", len(cfg.Replicas),
+		"tls", cfg.TLS.Mode, "version", version)
 
 	if err := srv.Serve(ctx); err != nil {
 		return err
@@ -240,24 +257,49 @@ func backendsFrom(cfg *config.Config) []registry.Backend {
 	return backends
 }
 
-// reloadOnHUP reloads the config on SIGHUP and reconfigures the registry's
-// backend set, so replicas can be added or removed without a restart.
-func reloadOnHUP(ctx context.Context, logger *slog.Logger, path string, reg *registry.Registry) {
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
-	defer signal.Stop(hup)
+// reloader re-reads the config on SIGHUP. It swaps in the new replica set
+// and reloads the client TLS certificate, key and client CA, so replicas can
+// come and go and certificates can rotate without a restart. Changing
+// tls.mode still needs one.
+type reloader struct {
+	path     string
+	log      *slog.Logger
+	backends interface{ Reconfigure([]registry.Backend) }
+	// tls is nil when pgpilot started with TLS off.
+	tls     *tlsconf.Server
+	tlsMode string
+}
+
+// run reloads on every signal from hup until ctx is done.
+func (r *reloader) run(ctx context.Context, hup <-chan os.Signal) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-hup:
-			cfg, err := config.Load(path)
-			if err != nil {
-				logger.Warn("config reload failed", "error", err)
-				continue
-			}
-			reg.Reconfigure(backendsFrom(cfg))
-			logger.Info("config reloaded", "replicas", len(cfg.Replicas))
+			r.reload()
 		}
 	}
+}
+
+// reload loads the config once. A config that doesn't load (including a cert
+// that doesn't load) changes nothing.
+func (r *reloader) reload() {
+	cfg, err := config.Load(r.path)
+	if err != nil {
+		r.log.Warn("config reload failed", "error", err)
+		return
+	}
+	r.backends.Reconfigure(backendsFrom(cfg))
+	if cfg.TLS.Mode != r.tlsMode {
+		r.log.Warn("tls.mode changed; restart pgpilot to apply it", "running", r.tlsMode, "config", cfg.TLS.Mode)
+	}
+	if r.tls != nil && cfg.TLS.Mode != config.TLSDisable {
+		if err := r.tls.Reload(cfg.TLS.Settings()); err != nil {
+			r.log.Warn("tls reload failed, keeping the old certificate", "error", err)
+		} else {
+			r.log.Info("tls certificate reloaded", "cert_file", cfg.TLS.CertFile)
+		}
+	}
+	r.log.Info("config reloaded", "replicas", len(cfg.Replicas))
 }
