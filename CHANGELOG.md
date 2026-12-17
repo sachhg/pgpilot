@@ -91,8 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they were parsed with no transaction open, in a session that isn't pinned;
   anything parsed inside a transaction or a pinned session is private to that
   session, and so is everything in a transaction that ran `SET LOCAL` or
-  `set_config`. A statement the server reports gone or stale (26000, 0A000)
-  is dropped and parsed again, on every connection for 0A000. A replay of a
+  `set_config`. Every client Parse is a real Parse, and the newest copy
+  replaces the old one in the shared cache. A statement the server reports
+  gone or stale (26000, 0A000) is dropped and parsed again, on every
+  connection for 0A000. A replay of a
   statement the client saw described is checked first: if its result types
   changed, the client gets the 0A000 Postgres would send, and pgjdbc retries
   it on its own as it does against Postgres. `DEALLOCATE` and `DISCARD ALL`
@@ -128,9 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The reset is schema-qualified, and on a server without PL/pgSQL it falls
   back to `DISCARD ALL`. With `pool.max_prepared_statements` at 0 it still
   runs `DISCARD ALL`.
-- In routing mode, a connection whose session ran a DO block, a CALL or a
-  function pgpilot doesn't know has its SQL-level prepared statements dropped
-  before it goes back to the pool.
+- The pool's ping on a reused connection is now a count of statements made
+  with SQL `PREPARE` instead of `;`, still one round trip. A connection that
+  has any (only something hidden from pgpilot, like a DO block or a trigger,
+  leaves one) is discarded instead of handed to the next session.
 - A pinned session's relay now rewrites statement names too, so statements a
   session prepared before it pinned keep working.
 - The Dockerfile takes `VERSION`, `COMMIT`, and `GO_VERSION` build args, builds

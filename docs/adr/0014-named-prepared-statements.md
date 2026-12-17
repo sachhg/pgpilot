@@ -44,9 +44,8 @@ reaching the wrong statement. Several decisions below lean on that.
 **Only share what was parsed in a known context.** A shared statement is
 parsed once and handed to every session with the same SQL, so the context it
 was parsed in has to be one every session agrees on. That's a connection
-fresh from the pool with nobody's transaction open. So a statement is shared,
-both as a new entry in the cache and as a stand-in for a client's Parse
-(below), only when:
+fresh from the pool with nobody's transaction open. So a statement goes into
+the shared cache only when:
 
 - the session was idle when the request started: not in a transaction block
   (its last ReadyForQuery said `I`) and not pinned;
@@ -83,7 +82,9 @@ flag clears when the transaction ends. A request that changes the context
 itself turns private after its first Execute or Query.
 
 We got here from a review that found three ways the first version broke
-without this rule. After `ALTER TABLE ADD COLUMN`, the stand-in kept pointing
+without this rule. After `ALTER TABLE ADD COLUMN`, the stand-in (how the
+first versions answered a client's Parse, from a copy already on the
+connection; see below for why it's gone) kept pointing
 at the old statement, so the query failed with 0A000 "cached plan must not
 change result type" forever. In an aborted transaction, Postgres refuses any
 Parse with 25P02, but the stand-in said yes and the client's name was
@@ -120,7 +121,7 @@ same as ADR 0013 did for the unnamed portal.
 
 **Match every reply to the message it answers.** ADR 0013 counted the
 ParseCompletes it had to drop. That stops working once there are many injected
-Parses, stand-ins (below), and the server skipping everything after an error up
+Parses, shape checks (below), and the server skipping everything after an error up
 to the next Sync. A count can't say which Parse the server skipped, and getting
 it wrong either leaks a ParseComplete to the client or hangs the session waiting
 for one that isn't coming. So each request now pushes a record of every message
@@ -141,8 +142,7 @@ Describe of one of pgpilot's statements with 26000 (it's gone) or 0A000 (its
 table changed shape), that statement leaves the connection's cache and is
 queued to be closed. The client sees the same error it would get from
 Postgres, and the driver's re-prepare (pgx does it on its own after 0A000)
-is a real Parse. A client that closes a statement and parses the same SQL
-again in the same request gets a real Parse too, not a stand-in.
+is a real Parse, as every client Parse is (below).
 
 On 0A000 the statement is marked stale for every connection, not just the one
 that reported it: every copy added before the mark is treated as missing, so a
@@ -151,23 +151,23 @@ parses fresh instead of meeting the same error. The marks are a process-wide
 map keyed by statement, against a clock every cache insert ticks, capped at
 10,000 entries (forgetting them costs at most one more 0A000).
 
-If the client never really parsed the statement, because its Parse was
-answered by a stand-in, the stale error also forgets the client's name. A
-fresh client that met an old copy got 0A000 on its Describe, as anyone would,
-but then its retry Parse under the same name got 42P05 for a statement it
-never had, again and again. Now the retry is a real Parse.
+**A client Parse is always a real Parse.** It goes out under a fresh server
+name, and once it completes, that copy replaces any older one of the same
+statement in the connection's cache. The older copy is closed with the next
+eviction. Sharing happens after that: a replay, or a Bind on a connection
+that already has the statement, uses the newest copy there instead of parsing
+again. So a statement costs one Parse per client session, plus one per
+connection it's replayed on, not one per execution.
 
-**A client Parse of a statement the connection already has isn't parsed
-again**, when it's shareable as above. The client still needs its ParseComplete, in the right place in the
-reply stream, and only if the server would have got that far. So pgpilot sends a
-`Close('S', 'pgpilot_none')` in the Parse's place and relays its CloseComplete as
-a ParseComplete. Closing a name that doesn't exist succeeds without doing
-anything (checked against Postgres 16), and if an earlier error in the unit
-makes the server skip it, the client gets no ParseComplete, as it should. We
-turned down making up a ParseComplete in the proxy: it would have to be slotted
-into the reply stream at exactly the right point and held back after an error,
-which is the stand-in's job done by hand. Re-parsing under a fresh name was the
-other option, and it doubles the statements on every busy connection.
+The first two versions answered a client's Parse of a statement the
+connection already had with a stand-in: a `Close('S', 'pgpilot_none')` whose
+CloseComplete was relayed as the ParseComplete. It saved a Parse per session,
+but the copy it pointed at could predate a DDL change, so a client that
+connected after `ALTER TABLE` got one 0A000 Postgres would never have sent it
+(the third review showed it with psycopg), and the second review found the
+client's name stuck behind it with 42P05. Undoing that took more code than
+the Parse it saved. A real Parse is always parsed against the tables as they
+are, and the newest copy wins.
 
 **Close forgets the name, keeps the statement.** A client Close('S') removes the
 name from the session's map and goes out as the same do-nothing Close, so the
@@ -201,11 +201,12 @@ changes on the server, since Postgres refuses to run it if its tables change
 under it, so a known shape stays true for that copy. When a request needs a
 statement for a client that saw a shape:
 
+- a shared copy whose shape is known to match is used as it is;
+- any other shared copy (its shape is unknown, or it's another shape, as an
+  older copy on another connection may be) isn't used: the statement is
+  replayed, which makes a new copy that replaces it;
 - a replay is followed by a `Describe('S')` of the new copy and a Flush, and
   the request waits right there, at a gate, until the reply is in;
-- a shared copy whose shape is known is compared on the spot;
-- a shared copy whose shape isn't known gets the same `Describe('S')` and
-  gate, once (its shape is then known for everyone);
 - the session's own Parses and private copies need nothing.
 
 At the gate pgpilot sends one more message. If the shapes match, it's the
@@ -217,7 +218,10 @@ re-prepares and retries on its own. With it, pgjdbc behaves through pgpilot
 exactly as it does against Postgres: the application never sees the error.
 Because it's a real error, the server skips the rest of the unit and an open
 transaction aborts, as it would have. A client that didn't describe the
-statement has nothing to compare, and gets no check.
+statement has nothing to compare, and gets no check. Replaying a copy of
+another shape rather than refusing it matters for a client that connected
+after the change: its view is the new one, and the old copy is what's out of
+date.
 
 Comparing as the replies come back wouldn't do: by then the Bind and Execute
 behind the replay have run, writes included. The review asked for the check
@@ -313,18 +317,32 @@ extension) the reset failed on every release and cost the pool a connection
 each time. Now the first failure marks the connection, and from then on its
 resets are plain `DISCARD ALL` plus clearing the cache.
 
-Routing mode doesn't reset between requests, so the same DO block trick
-worked there too. A connection whose session ran something pgpilot can't see
-into, a DO block, a CALL, or a function that isn't a known built-in, is
-marked dirty. Before a dirty connection goes back to the pool, pgpilot drops
-every statement made with SQL `PREPARE` on it, with the same count first, and
-clears the cache if anything was planted. Built-ins like `now()`, `count()`
-or `lower()` don't count, and nothing pins: the cost is one round trip when a
-dirty connection is released.
+**The pool's ping looks for hidden statements.** A connection taken from the
+pool for reuse gets a ping. It used to be `;`. It's now
+`SELECT pg_catalog.count(*) FROM pg_catalog.pg_prepared_statements WHERE
+from_sql`, still one round trip, and it works on a hot standby. A session
+that gave its connection back cleanly never leaves a statement made with SQL
+`PREPARE`: a visible `PREPARE` pins the session, a pinned connection is reset
+with `DISCARD ALL`, and transaction mode's reset drops them. So a count above
+zero means something pgpilot couldn't see made one, in a DO block, a
+function, or a trigger on a plain `INSERT`, maybe under one of pgpilot's
+names, to make the next session run its SQL. The pool throws such a
+connection away, the same way it does one whose ping fails, and dials a new
+one. That's simpler than cleaning it, it needs no PL/pgSQL, and it should
+never happen to a well-behaved app.
 
-The `;` ping a connection gets when it's taken from the pool drops the unnamed
-statement but keeps named ones (checked on Postgres 16), so it needs no
-special handling.
+The second version tried to catch this by marking a connection dirty when its
+session ran a DO block, a CALL or a function pgpilot didn't know, and
+dropping SQL-level statements before releasing it. The third review planted
+SQL through a trigger and through a user overload of a built-in's name
+(`public.upper(int)`), neither of which it saw, and the list cost a round
+trip on ordinary reads that call `date()` or a jsonb function (about 110 µs,
+45%, on loopback). The ping catches every way in, costs nothing extra, and
+also stops a hidden `PREPARE` leaking from one session to the next in
+routing mode, which predates this ADR.
+
+Like any simple query, the ping drops the unnamed statement and keeps named
+ones (checked on Postgres 16).
 
 **SQL that names a protocol statement.** `DEALLOCATE name` and `EXECUTE name`
 refer to the client's name, which doesn't exist on the server. In a simple
@@ -393,9 +411,14 @@ which empties its cache.
   (42.7.4, `prepareThreshold=1`) by hand: through pgpilot it now reads 7
   after the type change, the same as against Postgres. It isn't in CI, because
   it needs a JDK and the driver jar on top of the cluster, for a check the Go
-  test already makes at the protocol level.
-- A statement costs one Parse on each backend connection it runs on, and the
-  first use on a connection costs one extra round trip inside the same request.
+  test already makes at the protocol level. The third review's
+  (`TestReview3...`) plant SQL through a trigger and through a user overload
+  of a built-in's name, and run a pgx client that connects after `ADD
+  COLUMN`, which must work on its first try. The psycopg version of that
+  (`0A000, 7, 7` before) now reads `7, 7, 7`, as against Postgres.
+- A statement costs one Parse per client session that prepares it, plus one
+  on each other backend connection it runs on, where the first use costs one
+  extra round trip inside the same request. Executions after that cost none.
   Statements parsed inside transactions or pinned sessions aren't shared, so
   an app that prepares everything inside explicit transactions gets a Parse
   per transaction, the same as with `DISCARD ALL` between transactions: the
@@ -421,9 +444,23 @@ which empties its cache.
   quotes. With `standard_conforming_strings` off, a backslash in the name
   could change how the message reads, but only in the error the client gets
   for its own query.
-- Calling a function pgpilot doesn't know (user code, or a built-in missing
-  from its short list) marks the connection dirty and costs a round trip when
-  it goes back to the pool in routing mode.
+- Known limits of the shape check:
+  - A refusal reports only the error. Postgres would also have sent replies
+    for the messages before the failing Bind in the same unit (pgjdbc's
+    batch update counts differ), but the transaction ends the same way:
+    the implicit one rolls back, an explicit one aborts.
+  - Every unit that needs a gate costs one more round trip, and pgx in
+    DescribeExec mode, which describes every statement, pays it whenever a
+    statement is replayed.
+  - COPY FROM STDIN over the extended protocol, followed in the same
+    request by a unit that needs a gate, drops the session: the gate can't
+    be answered while the backend waits for COPY data.
+  - Shapes are compared by type OID only. A change of typmod
+    (`varchar(10)` to `varchar(20)`) or collation isn't caught; Postgres
+    would refuse it.
+  - Stale marks are keyed by statement, not by database, so a 0A000 in one
+    database makes the same SQL parse again in another. That only costs a
+    Parse.
 - Detection still sees the original SQL, so a refused `PREPARE pgpilot_x`
   pins the session though it never runs.
 - `EXECUTE name` in SQL costs a Parse and a Close each time. Drivers don't do
@@ -436,5 +473,6 @@ which empties its cache.
   after a `DEALLOCATE ALL` succeeds (it's cheaper to just forget, since names
   aren't reused); sharing inside transactions and trusting Postgres to re-parse
   on a `search_path` change (it does, but a different result shape still
-  fails where Postgres alone wouldn't, and an aborted transaction can't be
-  answered by a stand-in at all).
+  fails where Postgres alone wouldn't); answering a client's Parse with a
+  copy already on the connection (above); a list of functions that can't
+  run SQL, to decide which connections to clean (above).
