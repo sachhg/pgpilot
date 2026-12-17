@@ -41,7 +41,9 @@ portal anywhere (Parse, Bind, Describe, Execute, Close) takes the old path: pin
 to the primary and relay continuously. So do FunctionCall, a message type the
 batch reader doesn't expect, a batch over 64 MiB, and a single message too big
 to buffer. That fallback is one function, `pinExtended`, so named-statement
-tracking can replace it without touching the rest.
+tracking can replace it without touching the rest. It replays the session's
+unnamed statement first when the pinned batch uses it, including a Bind or
+Describe too big to look inside.
 
 That decides which clients get routed in this phase. pgx in its exec,
 describe-exec and cache-describe modes uses the unnamed statement, and so does
@@ -132,9 +134,10 @@ pin through the same fallback.
   Flush, COPY, failover, the named fallback and transaction mode. The
   integration suite does the same with pgx against the real cluster, including
   the strict-mode acceptance test with replay paused.
-- Replay re-parses the statement on the backend. pgx's default exec mode sends
-  Parse in every batch anyway, so that only costs anything for describe-exec
-  style clients.
+- Replay re-parses the statement on the backend. Clients that send Parse in
+  every batch (pgx exec mode, node-postgres without a statement name) never
+  need it. It costs an extra Parse for clients that split Parse and Bind into
+  separate batches, like pgx describe-exec.
 - Detection only sees what the statement says. A user-defined function that
   calls set_config or takes an advisory lock inside its body looks like a plain
   read and can still leave state on a replica connection. Apps that do that
