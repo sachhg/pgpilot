@@ -13,20 +13,21 @@ decision has an [ADR](adr/), indexed in [`docs/adr/README.md`](adr/README.md).
 
 | Package | Responsibility |
 | --- | --- |
-| `cmd/pgpilot` | Entry point: load config, build the manager/registry/policy/metrics and client TLS, serve the proxy and the metrics endpoint, reload replicas and the TLS cert on `SIGHUP`. |
+| `cmd/pgpilot` | Entry point: load config, build the backend dialer, manager/registry/policy/metrics and client TLS, serve the proxy and the metrics endpoint, reload replicas and both TLS configs on `SIGHUP`. |
 | `internal/proxy` | The client-facing server and per-session state machine: TLS negotiation (SSLRequest, direct TLS, `allow`/`require`), SCRAM auth, per-query classification, routing, fencing, and failover. |
 | `internal/protocol` | Wire-message framing and the transaction-status tracker, over `pgproto3`. |
 | `internal/scram` | SCRAM-SHA-256, both the server side (verify clients) and the client side (authenticate to backends). |
-| `internal/backend` | `Manager` of per-`(user, database, address)` connection pools; a `Conn` is a SCRAM-authenticated backend connection. |
+| `internal/backend` | The `Dialer` that opens every backend connection (TCP, SSLRequest and TLS per `backend_tls`), and the `Manager` of per-`(user, database, address)` connection pools; a `Conn` is a SCRAM-authenticated backend connection. |
 | `internal/pool` | A bounded, health-checked connection pool with backpressure and idle reaping. |
-| `internal/config` | JSON configuration: listen/primary/replicas/users, pool, health, fencing, routing, observability, TLS. |
-| `internal/tlsconf` | Loads the TLS cert, key and client CA, and hands the proxy a `tls.Config` that picks up `SIGHUP` reloads. |
+| `internal/config` | JSON configuration: listen/primary/replicas/users, pool, health, fencing, routing, observability, client and backend TLS. |
+| `internal/tlsconf` | Loads TLS material for both sides: the server cert, key and client CA the proxy serves clients with, and the backend CA, client cert and mode the dialer uses. Both pick up `SIGHUP` reloads. |
 | `internal/classify` | Read-vs-write classification from the pg_query parse tree, plus query fingerprints. |
 | `internal/detect` | Detection of features that break transaction pooling (temp tables, `LISTEN`, session GUCs, prepared statements). |
 | `internal/registry` | Background health poller: per-backend role, replication lag, and a circuit breaker. |
 | `internal/router` | The routing policy that picks among eligible replicas: round-robin, least-in-flight, or latency-scored. |
 | `internal/metrics` | Prometheus instrumentation and the scrape-time state collector. |
 | `internal/faultproxy` | Test-only TCP fault injector (blackhole, sever, latency). |
+| `internal/pgtest` | Test-only fake Postgres that speaks SSLRequest and TLS, for tests of anything that dials. |
 | `internal/bench` | Benchmark harness: workload runner, statistics, and SVG charts. |
 
 ## Session lifecycle
@@ -54,7 +55,7 @@ sequenceDiagram
     loop each simple query or extended batch (up to Sync)
         C->>P: Query, or Parse/Bind/Execute/Sync
         Note over P: classify, choose target, fence check
-        P->>B: acquire pooled conn (SCRAM), forward query
+        P->>B: acquire pooled conn (SSLRequest, TLS, SCRAM), forward query
         B-->>P: rows … ReadyForQuery
         P-->>C: rows … ReadyForQuery
         Note over P: on write commit, advance the fence
@@ -115,7 +116,11 @@ flowchart TD
 ## Pooling and health
 
 Backends are pooled per `(user, database, address)`, and every connection is
-SCRAM-authenticated. `pool.mode` is either `session` (a client holds a backend
+SCRAM-authenticated. Every backend connection, pooled or the health poller's,
+is opened by one `backend.Dialer`, which sends SSLRequest and runs TLS as
+`backend_tls.mode` says (default `prefer`, like libpq). A `SIGHUP` swaps the
+backend TLS settings for the next connection.
+[ADR 0016](adr/0016-backend-tls.md). `pool.mode` is either `session` (a client holds a backend
 for its whole session) or `transaction` (a backend goes back to the pool
 between transactions). In transaction mode, pg_query detection pins any session
 that uses a feature transaction pooling would break.

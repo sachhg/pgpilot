@@ -133,6 +133,14 @@ primary uses physical streaming replication with a dedicated slot per standby;
 each replica bootstraps with `pg_basebackup`. Design in
 [`docs/adr/0001-dev-cluster-replication.md`](docs/adr/0001-dev-cluster-replication.md).
 
+Every node serves TLS with a cert from a throwaway test CA the primary makes
+on first start ([`docker/certs/gen-certs.sh`](docker/certs/gen-certs.sh)).
+Nothing secret is checked in. To try `verify-full` against the cluster, copy
+the CA out with `docker compose exec primary cat /certs/ca.crt > ca.crt`. The
+`pgpilot_tls` role (password `pgpilot_tls`) can only connect over TLS, which
+the integration tests use to prove pgpilot's backend connections are
+encrypted. A cluster made before this needs `make down && make up`.
+
 ## Running the proxy
 
 pgpilot reads a JSON config file (see [`pgpilot.example.json`](pgpilot.example.json)):
@@ -214,9 +222,84 @@ PostgreSQL 17's `sslnegotiation=direct` works too, as long as the client
 sends the `postgresql` ALPN protocol (libpq 17 does). GSS encryption isn't
 supported: GSSENCRequest gets `N`, and libpq falls back to TLS or cleartext on
 its own. Cancel requests are still accepted in cleartext under `require`,
-because pgx and libpq before 17 send them that way. pgpilot talks to the
-backends in cleartext for now. Design in
+because pgx and libpq before 17 send them that way. Design in
 [`docs/adr/0015-client-tls.md`](docs/adr/0015-client-tls.md).
+
+### TLS to the backends
+
+pgpilot talks TLS to the primary and replicas too, set by a `backend_tls`
+section that covers all of them:
+
+```json
+"backend_tls": {
+  "mode": "verify-full",
+  "root_cert_file": "/etc/pgpilot/backend-ca.pem",
+  "cert_file": "",
+  "key_file": "",
+  "min_version": "1.2",
+  "server_name": ""
+}
+```
+
+- `mode` works like libpq's `sslmode`, with pgpilot as the client:
+  - `disable` never asks for TLS.
+  - `prefer` (the default, as in libpq) asks for TLS and carries on in
+    cleartext if the server says no.
+  - `require` insists on TLS.
+  - `verify-ca` also checks the cert chains to `root_cert_file`.
+  - `verify-full` also checks the cert names the host pgpilot dialed.
+
+  **`prefer` and `require` don't stop a man in the middle.** They encrypt,
+  but they don't check who's on the other end, so anyone on the path can
+  present their own cert, and under `prefer` they can just refuse TLS. Use
+  `verify-full` for anything that leaves a network you trust.
+- `root_cert_file` is the CA bundle. `verify-ca` and `verify-full` use the
+  system pool without it, which won't have private CAs or RDS's. Setting it
+  with `prefer` or `require` is an error, since they'd ignore it.
+- `cert_file` and `key_file` are an optional client cert, for `cert` auth or
+  `clientcert=verify-ca` in `pg_hba.conf`. SCRAM still runs on top.
+- `min_version` is `1.2` (default) or `1.3`.
+- `server_name` overrides the name sent in SNI and the name `verify-full`
+  checks, which helps when you dial backends by IP. It applies to every
+  backend, so it only fits when one cert covers them all. Left empty, each
+  backend is checked against the host in its address.
+
+The files are loaded at startup, so a missing file or a key that doesn't match
+its cert stops pgpilot from starting. `SIGHUP` reloads all of it, `mode`
+included, for the next backend connection. Connections already in the pool
+(and the health poller's) keep their session until they're closed, so restart
+if you tighten the mode and need every connection moved over at once.
+
+pgpilot reads the server's one-byte answer to SSLRequest straight off the
+socket and drops the connection if anything else arrived with it, the fix
+libpq made for CVE-2021-23222. Pooled connections, health and lag polls and
+failover redials all go through the same dialer, and a test fails if new code
+dials Postgres any other way. SCRAM channel binding (`SCRAM-SHA-256-PLUS`) to
+the backends isn't supported yet; a backend that only offers it gets a clear
+error. Design in [`docs/adr/0016-backend-tls.md`](docs/adr/0016-backend-tls.md).
+
+#### Amazon RDS
+
+RDS for PostgreSQL 15 and later sets `rds.force_ssl=1`, so pgpilot needs TLS
+to connect at all. The default `prefer` gets you encryption, but check the
+cert too: download the RDS CA bundle and use `verify-full` with the instance
+endpoint as the backend address.
+
+```sh
+curl -o /etc/pgpilot/rds-global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+```
+
+```json
+"primary": "mydb.abc123xyz.us-east-1.rds.amazonaws.com:5432",
+"backend_tls": {
+  "mode": "verify-full",
+  "root_cert_file": "/etc/pgpilot/rds-global-bundle.pem"
+}
+```
+
+Read replicas have their own endpoints, and the bundle covers them too. The
+RDS CAs aren't in the system pool, so `verify-ca` or `verify-full` without
+`root_cert_file` fails with "unknown authority".
 
 ### Routing and LSN fencing
 
@@ -280,6 +363,8 @@ The exported metrics cover:
 - client sessions (opened, closed, active), TLS sessions by version and failed
   TLS handshakes, and pool saturation (idle/in-use connections and waiters per
   backend);
+- backend connections opened, by backend and TLS version (`none` for
+  cleartext), and backend TLS failures;
 - routing decisions by `target` and `reason`, fence fallbacks, and read
   failovers;
 - query latency as a histogram per target (so p50/p95/p99 come from
@@ -314,7 +399,7 @@ Design in
 A background poller (`internal/registry`) tracks each backend's role and
 replication lag (bytes and seconds) and trips a per-backend circuit breaker with
 exponential backoff when a backend stops responding. `SIGHUP` reloads the replica
-set (and the TLS cert) without a restart. See
+set (and the TLS settings on both sides) without a restart. See
 [`docs/adr/0007-replica-registry-and-health.md`](docs/adr/0007-replica-registry-and-health.md).
 
 ### Pool modes
