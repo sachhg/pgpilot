@@ -363,9 +363,10 @@ func TestReview2DoBlockHijackTxMode(t *testing.T) {
 	}
 }
 
-// A client that never saw the old shape meets a stale shared statement
-// through a stand-in. Its Describe gets 0A000, and its retry must be a real
-// Parse, not a 42P05 for a name it never really got.
+// A client that never saw the old shape, on a pool whose connections hold
+// stale copies. The second review found its retry stuck on 42P05 behind a
+// stand-in; since the third, its Parse is always real and the first try
+// works, as it does against Postgres.
 func TestReview2FreshClientMeetsStaleStandIn(t *testing.T) {
 	for _, size := range []int{1, 2} {
 		compose := requireCluster(t)
@@ -392,7 +393,7 @@ func TestReview2FreshClientMeetsStaleStandIn(t *testing.T) {
 			var a int
 			var b *int
 			err := fresh.QueryRow(ctx, q, 1).Scan(&a, &b)
-			if err != nil && (i > 0 || !isStalePlan(err)) {
+			if err != nil {
 				t.Errorf("pool %d: fresh client attempt %d: %v", size, i, err)
 			}
 		}

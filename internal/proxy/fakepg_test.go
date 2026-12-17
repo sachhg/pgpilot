@@ -57,7 +57,7 @@ type fakePG struct {
 	mu     sync.Mutex
 	nextID int      // connection counter, for row tags
 	execs  []string // every statement run, in order
-	resets int      // statement resets run (between transactions or after something opaque)
+	resets int      // statement resets run between transactions
 	conns  map[net.Conn]bool
 	state  map[string]*fakeConn // by connection id
 	wg     sync.WaitGroup

@@ -168,7 +168,8 @@ func TestReviewDeallocatePgpilotNameHijack(t *testing.T) {
 		t.Errorf("extended EXECUTE %s ran another session's statement: %d", name, stolen)
 	}
 
-	// Prepare x as the same SQL: stand-in, so x -> the dropped name.
+	// Prepare x as the same SQL. The first version answered it with a
+	// stand-in, so x pointed at the dropped name.
 	_, err := pc.Prepare(ctx, "x", "SELECT $1::int + 1", nil)
 	t.Logf("prepare x (same SQL): %v", err)
 	// Reuse x with different SQL: goes out as Parse <name> and now succeeds.
@@ -239,7 +240,8 @@ func TestReviewAbortedTxDirectControl(t *testing.T) {
 
 // Per-tenant SET LOCAL search_path in transaction mode (doesn't pin). Two
 // tenants whose "items" tables differ in shape: Postgres gives each a fresh
-// Parse, and so must pgpilot, rather than a stand-in for tenant A's statement.
+// Parse, and so must pgpilot, rather than tenant A's statement (the first
+// version answered it with a stand-in for that).
 func TestReviewSetLocalSearchPathStandIn(t *testing.T) {
 	compose := requireCluster(t)
 	execOn(t, compose, "primary", "DROP SCHEMA IF EXISTS rv_a CASCADE; DROP SCHEMA IF EXISTS rv_b CASCADE; "+
