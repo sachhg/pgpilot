@@ -108,6 +108,7 @@ type Server struct {
 	serverNonce     string
 	salt            []byte
 	iterations      int
+	gs2Header       string
 	clientFirstBare string
 	serverFirst     string
 	storedKey       []byte
@@ -143,6 +144,13 @@ func (s *Server) HandleClientFirst(clientFirst string) (string, error) {
 	if c2 < 0 {
 		return "", errors.New("scram: malformed client-first message")
 	}
+	// "n" means the client doesn't do channel binding. "y" means it does but
+	// thinks the server doesn't, which is what libpq sends over TLS when the
+	// server only offers SCRAM-SHA-256. That's true here, so both are fine.
+	if flag := clientFirst[:c1]; flag != "n" && flag != "y" {
+		return "", errors.New("scram: malformed client-first message")
+	}
+	s.gs2Header = clientFirst[:c1+1+c2+1]
 	s.clientFirstBare = clientFirst[c1+1+c2+1:]
 
 	nonce, ok := field(s.clientFirstBare, "r=")
@@ -166,7 +174,8 @@ func (s *Server) HandleClientFirst(clientFirst string) (string, error) {
 // HandleClientFinal verifies the client-final message and returns the
 // server-final message. It returns ErrAuthFailed if the proof does not verify.
 func (s *Server) HandleClientFinal(clientFinal string) (string, error) {
-	if cb, ok := field(clientFinal, "c="); !ok || cb != channelBinding {
+	// c= echoes the gs2 header from client-first, base64 encoded.
+	if cb, ok := field(clientFinal, "c="); !ok || cb != base64.StdEncoding.EncodeToString([]byte(s.gs2Header)) {
 		return "", errors.New("scram: unexpected channel binding")
 	}
 	if r, ok := field(clientFinal, "r="); !ok || r != s.clientNonce+s.serverNonce {

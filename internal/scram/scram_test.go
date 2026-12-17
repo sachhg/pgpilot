@@ -1,6 +1,7 @@
 package scram
 
 import (
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -125,5 +126,55 @@ func TestClient_RejectsServerNonceNotExtendingClientNonce(t *testing.T) {
 	// server nonce that does not start with the client nonce
 	if _, err := client.HandleServerFirst("r=ZZZZ,s=MDEyMzQ1Njc4OWFiY2RlZg==,i=4096"); err == nil {
 		t.Fatal("client accepted a server nonce that does not extend its own")
+	}
+}
+
+// libpqStyleFinal builds a client-final message the way libpq does over TLS
+// against a server that only offers SCRAM-SHA-256: the gs2 flag is "y" and c=
+// carries base64("y,,").
+func libpqStyleFinal(t *testing.T, password, clientFirstBare, serverFirst string) string {
+	t.Helper()
+	nonce, salt, iterations, err := parseServerFirst(serverFirst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salted := saltedPassword(password, salt, iterations)
+	clientKey := hmacSum(salted, []byte("Client Key"))
+	withoutProof := "c=" + base64.StdEncoding.EncodeToString([]byte("y,,")) + ",r=" + nonce
+	authMessage := clientFirstBare + "," + serverFirst + "," + withoutProof
+	proof := xorBytes(clientKey, hmacSum(sha256Sum(clientKey), []byte(authMessage)))
+	return withoutProof + ",p=" + base64.StdEncoding.EncodeToString(proof)
+}
+
+func TestServer_AcceptsYFlagFromTLSClients(t *testing.T) {
+	server, _ := NewServer("pencil")
+	bare := "n=,r=clientnonce"
+	serverFirst, err := server.HandleClientFirst("y,," + bare)
+	if err != nil {
+		t.Fatalf("client-first with y flag: %v", err)
+	}
+	if _, err := server.HandleClientFinal(libpqStyleFinal(t, "pencil", bare, serverFirst)); err != nil {
+		t.Fatalf("client-final with c=eSws: %v", err)
+	}
+}
+
+func TestServer_RejectsMismatchedChannelBindingEcho(t *testing.T) {
+	// A client that says "n" in client-first but echoes "y,," in client-final
+	// has had its messages tampered with.
+	server, _ := NewServer("pencil")
+	bare := "n=,r=clientnonce"
+	serverFirst, err := server.HandleClientFirst("n,," + bare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.HandleClientFinal(libpqStyleFinal(t, "pencil", bare, serverFirst)); err == nil {
+		t.Fatal("server accepted a c= that doesn't match the client-first gs2 header")
+	}
+}
+
+func TestServer_RejectsUnknownGS2Flag(t *testing.T) {
+	server, _ := NewServer("pencil")
+	if _, err := server.HandleClientFirst("x,,n=,r=abc"); err == nil {
+		t.Fatal("server accepted an unknown gs2 flag")
 	}
 }
