@@ -39,18 +39,49 @@ The goal is to do one thing (correct, observable read/write routing) well.
 
 ## Status
 
-Early development, built in phases (see the roadmap). Not production-ready yet.
+Version 0.2.0. pgpilot works end to end against real Postgres and has unit,
+integration and fault-injection suites, but it hasn't run in anyone's
+production yet. Try it in staging first.
 
-pgpilot now **routes**. It authenticates each client with SCRAM-SHA-256, pools
-connections, and classifies each query. Writes go to the primary and reads go to
-a replica, with a per-session LSN fence enforcing read-your-writes. Reads are
-balanced across eligible replicas by a selectable routing policy (round-robin,
-least-in-flight, or latency-scored). When a backend is down, pgpilot **fails the
-read over** to a healthy one instead of dropping the client.
+What works:
 
-It exposes Prometheus metrics, per-session structured logs, and an optional
-pprof endpoint. There's also a reproducible [benchmark suite](#benchmarks)
-comparing it to a direct connection and to pgbouncer.
+- SCRAM-SHA-256 for clients, and SCRAM to the backends with the server's
+  signature checked.
+- Session and transaction pooling, per `(user, database)`.
+- Read/write routing with a per-session LSN fence (`strict`, `bounded`,
+  `relaxed`) for simple queries and the extended protocol, named prepared
+  statements included.
+- Three replica policies, read failover, health polling and circuit breakers.
+- TLS from clients (mutual TLS optional) and to the backends, up to
+  `verify-full`.
+- Cancel requests: Ctrl-C, pgx context cancellation, JDBC query timeouts.
+- Prometheus metrics, debug routing logs, pprof and a Grafana dashboard.
+
+New in 0.2.0: extended-protocol and named-statement routing, TLS on both
+sides, cancel forwarding, protocol 3.2 clients, release binaries and a
+container image. See the [CHANGELOG](CHANGELOG.md), which also has upgrade
+notes for 0.1.0 users.
+
+Known limits:
+
+- pgpilot costs throughput. On one laptop it serves reads at about 41% of a
+  direct connection and about half of pgbouncer (see
+  [Benchmarks](#benchmarks)).
+- Session-state detection reads the SQL, not function bodies, so a function
+  that calls `set_config` inside can leave state on a pooled connection.
+  [ADR 0013](docs/adr/0013-extended-protocol-routing.md).
+- A batch that sends Flush before Sync goes to the primary.
+  [ADR 0013](docs/adr/0013-extended-protocol-routing.md).
+- A replayed named statement's result shape is checked by type OID only, so a
+  `varchar(10)` to `varchar(20)` change isn't caught.
+  [ADR 0014](docs/adr/0014-named-prepared-statements.md).
+- No SCRAM channel binding (`SCRAM-SHA-256-PLUS`) to the backends, and no GSS
+  encryption from clients. [ADR 0015](docs/adr/0015-client-tls.md),
+  [ADR 0016](docs/adr/0016-backend-tls.md).
+- A cancel sent before pgpilot has handed the request to a backend is
+  dropped, and the guarantee that a cancel never hits another client's query
+  needs real Postgres behind pgpilot.
+  [ADR 0017](docs/adr/0017-cancel-requests.md).
 
 ## Roadmap
 
@@ -59,16 +90,24 @@ comparing it to a direct connection and to pgbouncer.
 |     0 | Repo hygiene, CI, licensing                                  | done   |
 |     1 | Dev cluster: primary + 2 streaming replicas (docker-compose) | done   |
 |     2 | Transparent proxy (byte-level passthrough)                   | done   |
-|     3 | Protocol codec (typed frontend/backend messages)            | done   |
-|     4 | Connection pooling (session + transaction)                  | done   |
-|     5 | Query classification (read vs. write via pg_query)          | done   |
-|     6 | Replica registry, health polling, circuit breakers          | done   |
+|     3 | Protocol codec (typed frontend/backend messages)             | done   |
+|     4 | Connection pooling (session + transaction)                   | done   |
+|     5 | Query classification (read vs. write via pg_query)           | done   |
+|     6 | Replica registry, health polling, circuit breakers           | done   |
 |     7 | LSN fencing                                                  | done   |
 |     8 | Routing policy engine                                        | done   |
-|     9 | Observability (Prometheus, structured logs, pprof)          | done   |
+|     9 | Observability (Prometheus, structured logs, pprof)           | done   |
 |    10 | Fault-injection harness                                      | done   |
-|    11 | Benchmarks vs. direct connection and pgbouncer              | done   |
-|    12 | Docs and the v0.1.0 release                                 | done   |
+|    11 | Benchmarks vs. direct connection and pgbouncer               | done   |
+|    12 | Docs and the v0.1.0 release                                  | done   |
+|    13 | Smoke and integration tests in CI                            | done   |
+|    14 | Extended-protocol routing (unnamed statements)               | done   |
+|    15 | Named prepared statements                                    | done   |
+|    16 | Cancel requests                                              | done   |
+|    17 | TLS between clients and pgpilot                              | done   |
+|    18 | TLS to the backends                                          | done   |
+|    19 | Release pipeline: binaries and a GHCR image                  | done   |
+|    20 | Benchmarks and docs for v0.2.0                               | done   |
 
 ## Documentation
 
@@ -78,6 +117,7 @@ comparing it to a direct connection and to pgbouncer.
   rejected, indexed in [`docs/adr/README.md`](docs/adr/README.md).
 - [Deploying on Kubernetes](k8s/README.md): manifests and a `Dockerfile`.
 - [Guided demo](docs/demo.sh): a scripted, asciinema-ready walkthrough.
+- [CHANGELOG](CHANGELOG.md): what changed in each release, and how to upgrade.
 
 ## Technology
 
@@ -93,9 +133,9 @@ comparing it to a direct connection and to pgbouncer.
 
 ## Install
 
-Grab an archive for your platform (linux amd64/arm64, macOS arm64) from the
-[releases page](https://github.com/sachhg/pgpilot/releases), check it against
-`SHA256SUMS`, and unpack it:
+Release binaries (linux amd64/arm64, macOS arm64) are on the
+[releases page](https://github.com/sachhg/pgpilot/releases). Check the archive
+against `SHA256SUMS` and unpack it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
@@ -103,17 +143,60 @@ tar -xzf pgpilot_0.2.0_linux_amd64.tar.gz
 ./pgpilot -version
 ```
 
-Or run the container image (amd64 and arm64), mounting your config:
+The archive has the binary, this README, the license and
+`pgpilot.example.json`. The Linux binaries are static.
+
+Or use the container image (amd64 and arm64):
 
 ```sh
-docker run --rm -p 6432:6432 -v "$PWD/pgpilot.json:/etc/pgpilot/pgpilot.json:ro" \
-  ghcr.io/sachhg/pgpilot
+docker pull ghcr.io/sachhg/pgpilot:0.2.0
 ```
 
-The config's `listen` address needs to be `0.0.0.0:6432` inside a container.
-To build from source instead, see below (needs Go and a C compiler).
+It runs as a non-root user and reads its config from
+`/etc/pgpilot/pgpilot.json`. To build from source instead you need Go and a C
+compiler (pg_query uses cgo): `make build` puts the binary in `bin/`.
 
 ## Quick start
+
+Write a config with your primary, replicas and the users clients log in as.
+Each user's password has to be the one Postgres has for that role, since
+pgpilot logs in to the backends as the same user. Start from
+[`pgpilot.example.json`](pgpilot.example.json):
+
+```json
+{
+  "listen": "0.0.0.0:6432",
+  "primary": "db-primary.internal:5432",
+  "replicas": ["db-replica-1.internal:5432", "db-replica-2.internal:5432"],
+  "users": [{"name": "app", "password": "app-password"}],
+  "pool": {"mode": "transaction", "max_size": 20},
+  "fencing": {"mode": "strict"},
+  "backend_tls": {"mode": "verify-full", "root_cert_file": "/etc/pgpilot/db-ca.pem"},
+  "observability": {"metrics_addr": "0.0.0.0:9090"}
+}
+```
+
+Save it as `pgpilot.json`, run it, and point a client at port 6432:
+
+```sh
+docker run --rm -p 6432:6432 -p 9090:9090 -v "$PWD:/etc/pgpilot:ro" \
+  ghcr.io/sachhg/pgpilot:0.2.0
+psql "host=localhost port=6432 dbname=app user=app"
+```
+
+In a container, `listen` has to be `0.0.0.0:6432`, not `127.0.0.1`. With the
+binary it's `./pgpilot -config pgpilot.json`. On Kubernetes, see
+[`k8s/README.md`](k8s/README.md).
+
+To try it with no database of your own, use the dev cluster in this repo:
+
+```sh
+make up      # a primary and two replicas in Docker, ports 55432 to 55434
+make build && ./bin/pgpilot -config pgpilot.example.json
+psql "host=localhost port=6432 dbname=pgpilot user=pgpilot"   # password pgpilot
+```
+
+## Development
 
 ```sh
 make build   # compile the binary into bin/
@@ -471,17 +554,44 @@ each one. pgpilot answers nothing on a cancel connection, hit or miss, like
 Postgres, and doesn't count it as a session. Design in
 [`docs/adr/0017-cancel-requests.md`](docs/adr/0017-cancel-requests.md).
 
+## Driver notes
+
+- **pgx** routes in every exec mode. It only sends a CancelRequest when you
+  set `CancelRequestContextWatcherHandler`; by default a cancelled context
+  closes the connection instead:
+
+  ```go
+  cfg.BuildContextWatcherHandler = func(pc *pgconn.PgConn) ctxwatch.Handler {
+      return &pgconn.CancelRequestContextWatcherHandler{Conn: pc}
+  }
+  ```
+
+- **pgjdbc and psycopg 3** switch a query to a named statement after five runs
+  (`prepareThreshold`), and those route like everything else.
+- **psycopg 3** doesn't retry a `0A000` ("cached plan must not change result
+  type") after a table changes under a prepared statement. pgjdbc does. That's
+  the same as talking to Postgres directly; pgpilot sends the error Postgres
+  would.
+- **Cancels** only have their no-cross-session guarantee when pgpilot talks
+  to Postgres itself. With PgBouncer, RDS Proxy or a similar layer between
+  pgpilot and the database, how long a cancel can linger is up to that layer,
+  so it could land on a later query.
+- **libpq 18** with `max_protocol_version=3.2` (or `latest`) is told 3.0 and
+  carries on, the same as with Postgres 17 and older.
+
 ## Benchmarks
 
 A reproducible suite compares pgpilot against a **direct** connection to the
 primary and against **pgbouncer** (transaction pooling), using a custom
 read-heavy load generator (`cmd/loadgen`) for throughput and true percentiles
-plus standard **pgbench** (TPC-B) as a baseline. Bring up the stack and run it:
+plus standard **pgbench** (TPC-B) as a baseline. Each shape runs in three pgx
+modes (simple protocol, unnamed statements, named statements), and one
+scenario turns on TLS for every hop. Bring up the stack and run it:
 
 ```sh
 make up          # the cluster
 make bench-up    # pgbouncer on :6433
-make bench-suite # runs the matrix, writes bench/results/
+make bench-suite # runs the matrix (about 40 minutes), writes bench/results/
 ```
 
 Methodology and the rationale are in
@@ -490,66 +600,95 @@ raw results and charts land in [`bench/results/`](bench/results/).
 
 ### Read the caveat first
 
-These are **single-machine** numbers: the primary and both replicas share the
-same CPU, so they **cannot** show the horizontal read-scaling win that separate
-replica hardware would give. They isolate two things instead: the cost of the
-proxy hop and routing, and how the read-your-writes fence behaves under writes.
-This is where pgpilot *loses*, published plainly.
+These are **Docker on one laptop** numbers. The primary, both replicas, the
+proxy and the load generator share the same CPU, so they **can't** show the
+read scaling that separate replica hardware would give, and the absolute
+numbers aren't production numbers. What they do show is the cost of the proxy
+hop and routing, and how the read-your-writes fence behaves under writes. This
+is where pgpilot *loses*, published plainly.
 
-### Results
+### v0.2.0 results
 
-Reference run on an Apple M3 Pro (11 cores, 18 GB), Postgres 16 and
-edoburu/pgbouncer 1.24.1 in Docker, 16 connections, 20 s per cell.
+Apple M3 Pro (11 cores, 18 GB), macOS on Darwin 27.2, Docker 28.3, Postgres 16 and
+edoburu/pgbouncer 1.24.1 (`max_prepared_statements=200`), 16 connections, 20 s
+per run after a 2 s warmup. Each number is the median of 3 runs; no run had
+an error, and every cell's runs were within 4% of each other on tps.
 
-**Read-only** (point SELECTs; pgpilot routes every read to a replica):
+**Read-only** (point SELECTs; pgpilot routes every read to a replica), tps and
+p99 per pgx mode:
 
-| target | tps | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: | ---: |
-| direct | 26,263 | 582µs | 867µs | 1.30ms |
-| pgbouncer | 22,874 | 681µs | 955µs | 1.19ms |
-| pgpilot (strict) | 11,462 | 1.34ms | 1.92ms | 2.60ms |
-| pgpilot (relaxed) | 11,433 | 1.33ms | 1.99ms | 2.69ms |
+| target | simple | unnamed (`exec`) | named (`cache-statement`) |
+| --- | ---: | ---: | ---: |
+| direct | 35,830 / 0.84ms | 34,997 / 0.84ms | 37,440 / 0.78ms |
+| pgbouncer | 31,873 / 0.78ms | 31,110 / 0.82ms | 30,607 / 0.80ms |
+| pgpilot (strict) | 14,700 / 1.79ms | 14,332 / 1.84ms | 15,245 / 1.75ms |
+| pgpilot (relaxed) | 14,805 / 1.78ms | 14,234 / 1.91ms | 15,504 / 1.72ms |
 
-**Read-heavy mixed** (20% point UPDATEs). The fence-fallback column is the share
-of reads pgpilot sent to the primary for read-your-writes:
+**Read-heavy mixed** (20% point UPDATEs), tps and p99. Strict sent 99.9% of
+reads to the primary in all three modes:
 
-| target | tps | p50 | p95 | p99 | fence-fallback |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| direct | 19,566 | 603µs | 2.09ms | 2.93ms | n/a |
-| pgbouncer | 16,160 | 792µs | 2.03ms | 2.63ms | n/a |
-| pgpilot (strict) | 8,879 | 1.53ms | 3.40ms | 4.74ms | **99.8%** |
-| pgpilot (relaxed) | 8,850 | 1.54ms | 3.43ms | 4.62ms | n/a |
+| target | simple | unnamed (`exec`) | named (`cache-statement`) |
+| --- | ---: | ---: | ---: |
+| direct | 28,035 / 1.94ms | 27,840 / 1.95ms | 29,340 / 1.86ms |
+| pgbouncer | 24,114 / 1.76ms | 23,880 / 1.78ms | 24,221 / 1.66ms |
+| pgpilot (strict) | 11,781 / 3.33ms | 11,532 / 3.37ms | 12,484 / 3.24ms |
+| pgpilot (relaxed) | 11,601 / 3.39ms | 11,357 / 3.48ms | 12,263 / 3.30ms |
 
-**pgbench** (TPC-B, write-heavy, WAL/fsync-bound, so pooling matters little):
+**TLS** (read-only, named statements, `verify-full` on every hop) against the
+same scenario in cleartext:
+
+| target | cleartext | TLS | change |
+| --- | ---: | ---: | ---: |
+| direct | 37,440 / 0.78ms | 36,201 / 0.80ms | -3% tps |
+| pgpilot (strict) | 15,245 / 1.75ms | 15,234 / 1.80ms | within noise |
+
+**pgbench** (TPC-B, write-heavy, WAL/fsync-bound, simple protocol):
 
 | target | tps | latency avg |
 | --- | ---: | ---: |
-| direct | 1,793 | 8.92ms |
-| pgbouncer | 1,543 | 10.37ms |
-| pgpilot (strict) | 1,253 | 12.76ms |
+| direct | 2,673 | 5.99ms |
+| pgbouncer | 2,511 | 6.37ms |
+| pgpilot (strict) | 1,834 | 8.73ms |
 
-![read-only throughput](bench/results/throughput-readonly.svg)
+![read-only throughput, named statements](bench/results/throughput-readonly-named.svg)
 
-![read-only latency](bench/results/latency-readonly.svg)
+![read-only latency, named statements](bench/results/latency-readonly-named.svg)
+
+Full tables with p50 and p95 are in
+[`bench/results/results.md`](bench/results/results.md).
 
 ### What the numbers say
 
-- **pgpilot costs throughput.** On this hardware it serves reads at roughly half
-  a direct connection and below pgbouncer: every query is parsed and classified,
-  reads take an extra network hop, and each write costs a `pg_current_wal_lsn()`
-  round-trip to advance the fence. That is the price of routing and
-  read-your-writes, and here (with no separate replica hardware to offload onto)
-  there is no throughput upside to offset it.
-- **Strict fencing is visible.** Under 20% writes, ~99.8% of reads fall back to
-  the primary: read-your-writes, working as designed, keeps a session from
-  reading behind its own write. `relaxed` keeps those reads on the replicas, at
-  the cost of possible staleness; the same throughput here only because pgpilot
-  is proxy-bound, not backend-bound, at this concurrency.
-- **Against pgbouncer**, the honest comparison, pgpilot is slower by the work it
-  does that pgbouncer does not: classify every statement, route it, and fence.
-  pgpilot's bet is that read scaling and read-your-writes are worth that overhead
-  on real replica hardware, which this single-box benchmark deliberately does
-  not measure.
+- **pgpilot still costs throughput.** It serves reads at about 41% of a direct
+  connection and 46% to 52% of pgbouncer, and adds 1 to 1.5ms at p99.
+  Every query is parsed and classified, reads take an extra hop, and each
+  write costs a `pg_current_wal_lsn()` round trip to move the fence. On one
+  box there's no separate replica hardware to make that back.
+- **The extended protocol costs nothing extra.** Named statements are pgpilot's
+  fastest mode, a little ahead of simple, and unnamed is within 3% of simple.
+  The shared statement cache and replay don't show up as overhead.
+- **TLS is cheap next to everything else.** It costs direct about 3% and
+  pgpilot nothing measurable, because connections are long-lived and the
+  proxy's per-query work dominates.
+- **Strict fencing is visible.** Under 20% writes, 99.9% of reads fall back to
+  the primary: read-your-writes, working as designed. `relaxed` keeps those
+  reads on the replicas but isn't faster here, because pgpilot is the
+  bottleneck at this concurrency, not the backends.
+- **Against v0.1.0**, pgpilot's share of direct slipped a few points (read-only
+  44% then, 41% now; mixed 45% then, 42% now). Direct itself got about 35%
+  faster after a macOS update, so the comparison is loose, and we haven't
+  profiled where the difference comes from.
+
+### v0.1.0 results
+
+One run per cell, same laptop on Darwin 24.6, simple protocol only.
+
+| target | read-only tps | read-only p99 | mixed tps | mixed p99 |
+| --- | ---: | ---: | ---: | ---: |
+| direct | 26,263 | 1.30ms | 19,566 | 2.93ms |
+| pgbouncer | 22,874 | 1.19ms | 16,160 | 2.63ms |
+| pgpilot (strict) | 11,462 | 2.60ms | 8,879 | 4.74ms |
+| pgpilot (relaxed) | 11,433 | 2.69ms | 8,850 | 4.62ms |
 
 ## License
 
