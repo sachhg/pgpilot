@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
+	"github.com/sachhg/pgpilot/internal/pgtest"
 	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
@@ -110,4 +111,46 @@ func TestDial_SCRAMMustFinishBeforeAuthenticationOk(t *testing.T) {
 	d := NewDialer(DialerConfig{TLS: tlsconf.NewClient(cc)})
 	_, err := dial(t, d, addr)
 	wantErr(t, err, "before finishing SCRAM")
+}
+
+// Turning allow_trust off on reload retires the connections that got in on
+// trust, the way a backend_tls change does, and leaves SCRAM ones alone.
+func TestManager_AllowTrustOffRetiresTrustConnections(t *testing.T) {
+	d := NewDialer(DialerConfig{})
+	d.SetAllowTrust(true)
+	m := NewManager(fakeTrust(t), map[string]string{"u": testPassword}, d,
+		PoolConfig{MaxSize: 2, AcquireTimeout: time.Second, IdleTimeout: time.Minute})
+	defer m.Close()
+	trusted := acquire(t, m)
+	if trusted.Stale() {
+		t.Fatal("a trust connection is stale while allow_trust is on")
+	}
+	m.Release("u", "db", acquire(t, m)) // a second one, left idle
+
+	srv := pgtest.Start(t, pgtest.Options{Password: testPassword})
+	scram, err := dial(t, d, srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d.SetAllowTrust(false)
+	if !trusted.Stale() {
+		t.Fatal("a trust connection isn't stale after allow_trust went off")
+	}
+	if scram.Stale() {
+		t.Fatal("a SCRAM connection went stale when allow_trust went off")
+	}
+	m.Release("u", "db", trusted)
+	if st := m.StatsByAddr(); len(st) != 1 || st[0].Idle != 1 || st[0].InUse != 0 {
+		t.Fatalf("pool after releasing a retired trust connection: %+v, want only the idle one left", st)
+	}
+	// The idle one is turned away and a fresh dial is refused.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := m.Acquire(ctx, "u", "db"); err == nil {
+		t.Fatal("got a trust connection with allow_trust off")
+	}
+	if st := m.StatsByAddr(); st[0].Idle != 0 || st[0].InUse != 0 {
+		t.Fatalf("pool still holds connections: %+v", st[0])
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -37,6 +38,13 @@ type Conn struct {
 	// dialed under, so Stale can tell when a reload changed them.
 	tlsSrc *tlsconf.Client
 	tlsGen uint64
+
+	// trusted is set when the server let this connection in without a
+	// password exchange although pgpilot had a password, which only
+	// backend_auth.allow_trust permits. allowTrust is the dialer's current
+	// setting, so Stale can retire the connection once it's turned off.
+	trusted    bool
+	allowTrust *atomic.Bool
 }
 
 // Close closes the underlying connection.
@@ -127,8 +135,10 @@ func (c *Conn) authenticate(user, password, database string, allowTrust bool) er
 		case *pgproto3.AuthenticationOk:
 			switch {
 			case state == authVerified:
-			case state == authNone && (password == "" || allowTrust):
-				// trust auth, allowed
+			case state == authNone && password == "":
+				// No password to check the server with.
+			case state == authNone && allowTrust:
+				c.trusted = true
 			case state == authNone:
 				return fmt.Errorf("backend: server let %q in without asking for a password (trust auth?); refusing, since anything in the path could do the same. Set backend_auth.allow_trust if the server really uses trust", user)
 			default:

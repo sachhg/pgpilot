@@ -81,7 +81,7 @@ func (d *Dialer) Dial(ctx context.Context, addr, user, password, database string
 	if err != nil {
 		return nil, err
 	}
-	c := &Conn{raw: raw, params: make(map[string]string), tlsSrc: d.tls, tlsGen: gen}
+	c := &Conn{raw: raw, params: make(map[string]string), tlsSrc: d.tls, tlsGen: gen, allowTrust: &d.allowTrust}
 	if err := c.authenticate(user, password, database, d.allowTrust.Load()); err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -139,7 +139,9 @@ func (d *Dialer) settings() (*tlsconf.ClientConfig, uint64) {
 // SetAllowTrust says whether a backend may let pgpilot in without any
 // password exchange (trust auth in pg_hba.conf). It's off by default: under
 // prefer or require, anyone in the path can answer with AuthenticationOk and
-// stand in for the database. It applies to the next dial.
+// stand in for the database. It applies to the next dial, and turning it off
+// also retires connections that got in on trust, the same way a backend_tls
+// change does.
 func (d *Dialer) SetAllowTrust(allow bool) { d.allowTrust.Store(allow) }
 
 // negotiate sends SSLRequest on raw and, if the server agrees, runs the TLS
@@ -240,11 +242,16 @@ func (c tlsConn) Close() error {
 	return err
 }
 
-// Stale reports whether the backend_tls settings have changed since this
-// connection was dialed. A stale connection is still sound to finish what it
-// is doing, but it shouldn't be handed out again: the pool discards it on
-// acquire and on release, and the health poller redials.
+// Stale reports whether the connection was set up under rules a reload has
+// since changed: the backend_tls settings, or backend_auth.allow_trust turned
+// off for a connection the server let in on trust. A stale connection is
+// still sound to finish what it is doing, but it shouldn't be handed out
+// again: the pool discards it on acquire and on release, and the health
+// poller redials.
 func (c *Conn) Stale() bool {
+	if c.trusted && c.allowTrust != nil && !c.allowTrust.Load() {
+		return true
+	}
 	return c.tlsSrc != nil && c.tlsSrc.Generation() != c.tlsGen
 }
 
