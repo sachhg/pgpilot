@@ -37,19 +37,38 @@ mutual TLS, and `min_version` is `1.2` (default) or `1.3`. `mode` picks the
 policy:
 
 - `disable`: the old behavior. Every SSLRequest gets `N`.
-- `allow`: TLS for clients that ask for it, cleartext for the rest. This is the
-  default when `cert_file` is set, so adding a cert is enough to turn TLS on
-  without breaking clients that use `sslmode=disable`.
+- `allow`: TLS for clients that ask for it, cleartext for the rest. Adding a
+  cert is enough to turn this on without breaking clients that use
+  `sslmode=disable`.
 - `require`: a cleartext StartupMessage gets `FATAL 28000` before any auth
   exchange, so no password-derived material crosses the wire in the clear.
 
-Loading the config loads the cert, key and CA, so a missing file, a key that
-doesn't match the cert, or `allow`/`require` without a cert fails at startup
-and fails a SIGHUP reload instead of failing on the first client. With
-`client_ca_file` set, a client that negotiates TLS must present a cert signed by
-that CA (`RequireAndVerifyClientCert`). The cert doesn't replace SCRAM, and its
-name isn't mapped to a user. Note that `allow` lets cleartext clients skip mTLS
-entirely, so mTLS only means something with `require`.
+Left empty, `mode` is `require` when `client_ca_file` is set, `allow` when any
+other TLS setting is, and `disable` when none is. An explicit `allow` with a
+`client_ca_file` is an error, because cleartext clients would walk around the
+cert check. A TLS setting without a cert (say `key_file` on its own) is an
+error too, instead of quietly leaving TLS off, and `min_version` is checked
+even with TLS off.
+
+Loading the config builds the server `tls.Config` from the files, so a missing
+file, a key that doesn't match the cert, or `allow`/`require` without a cert
+fails at startup and fails a SIGHUP reload instead of failing on the first
+client. The proxy fails closed as well: `proxy.New` returns an error when the
+config asks for `allow` or `require` and no TLS config was handed in.
+
+With `client_ca_file` set, every client must present a cert signed by that CA
+(`RequireAndVerifyClientCert`). The cert doesn't replace SCRAM, and its name
+isn't mapped to a user. Session tickets are off in this case. A resumed
+session skips the client cert check, and whether a ticket issued before a CA
+rotation still resumes afterward depends on the Go version, so every
+handshake is a full one instead.
+
+**Bound startup with `authentication_timeout`.** Like the Postgres setting of
+the same name, it defaults to 60s and covers everything up to
+AuthenticationOk: the TLS handshake (direct or after `S`), the StartupMessage
+and SCRAM. It's a deadline on the TCP connection, so it reaches through TLS,
+and it's cleared once the client is authenticated. A client that stalls is
+dropped without a message, as Postgres does.
 
 **Negotiate the way Postgres does.** SSLRequest gets `S`, the handshake runs on
 the socket, and the real StartupMessage is read over TLS. GSSENCRequest still
@@ -70,12 +89,15 @@ the handshake. On the SSLRequest path a client that offers no ALPN is fine
 (older libpq doesn't), and one that offers only something else fails the
 handshake, which is also what Postgres does.
 
-**Reload certificates in place.** `internal/tlsconf` builds a `tls.Config` and
-keeps it behind an atomic pointer. The proxy gets a config whose
+**Reload certificates in place.** `internal/tlsconf` keeps the server
+`tls.Config` behind an atomic pointer. The proxy gets a config whose
 `GetConfigForClient` returns the current one, so every handshake sees the
 latest cert, key, CA and min version. SIGHUP already re-read the config to
-reconfigure replicas; it now also reloads TLS. A reload that fails to load
-keeps the old cert. Changing `mode` still needs a restart, since going from
+reconfigure replicas; it now also reloads TLS. The reload is all or nothing:
+`config.Load` reads and checks every file and builds the `tls.Config`, and the
+reload swaps in that exact object, TLS first, then the replica set. Nothing
+after Load can fail, so a reload that doesn't load changes nothing and keeps
+the old cert. Changing `mode` still needs a restart, since going from
 `disable` to `allow` would need a cert the proxy never loaded, and that case
 isn't worth the extra plumbing.
 
@@ -84,6 +106,13 @@ any other startup packet, over TLS or not, and it's checked before the
 `require` rule. Turning away cleartext cancels would break cancellation for
 pgx and older libpq. (Phase 16 forwards them; until then they're read and
 ignored.)
+
+That means a cleartext CancelRequest also skips mTLS: it never goes through a
+handshake, so no client cert is checked. The cancel key in BackendKeyData is
+the only thing standing between anyone who can reach the port and a cancel.
+Phase 16 has to treat it that way: make the key unguessable (it comes from
+crypto/rand today), compare it in constant time, and only ever cancel the
+backend query of the session that key was handed to.
 
 **Close a TLS client without close_notify.** The relay closes the client
 connection to unblock goroutines stuck reading or writing it.
@@ -96,16 +125,20 @@ tells a client nothing it needs.
 **Fix SCRAM for libpq over TLS.** When the connection is encrypted and the
 server only offers `SCRAM-SHA-256`, libpq sends the gs2 flag `y` ("I could do
 channel binding, but you don't offer it") and echoes `y,,` in client-final.
-The SCRAM server used to insist on `n,,`. It now accepts `n` and `y` and checks
-`c=` against whatever the client actually sent. pgpilot still doesn't offer
-`SCRAM-SHA-256-PLUS`.
+The SCRAM server used to insist on `n,,`. It now takes exactly `n,,` or `y,,`
+(no authzid, which Postgres doesn't support either) and checks `c=` against
+the header the client sent. `scram.NewServer` takes a flag saying whether
+`SCRAM-SHA-256-PLUS` was advertised, and turns down `y` when it was, since
+that means the offer was stripped on the way. pgpilot doesn't offer -PLUS
+yet, so the flag is false.
 
 ## Consequences
 
 - `sslmode=require`, `verify-ca` and `verify-full` work against pgpilot. For
   `verify-full` the cert has to name the host clients connect to.
-- Startup and the handshake now stop on shutdown. Before this, a client that
-  connected and went quiet held up `Serve` until it left.
+- Startup and the handshake now stop on shutdown and after
+  `authentication_timeout`. Before this, a client that connected and went
+  quiet held up `Serve` until it left.
 - `pgpilot_client_tls_sessions_total{version}` counts sessions by negotiated
   version, and `pgpilot_client_tls_handshake_failures_total` counts handshakes
   that failed, which includes clients turned away for a bad or missing cert. The
