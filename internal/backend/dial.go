@@ -77,11 +77,11 @@ func NewDialer(cfg DialerConfig) *Dialer {
 // authenticates as user/password for the given database with SCRAM-SHA-256.
 // It returns once the backend reaches ReadyForQuery.
 func (d *Dialer) Dial(ctx context.Context, addr, user, password, database string) (*Conn, error) {
-	raw, err := d.Connect(ctx, addr)
+	raw, gen, err := d.connect(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	c := &Conn{raw: raw, params: make(map[string]string)}
+	c := &Conn{raw: raw, params: make(map[string]string), tlsSrc: d.tls, tlsGen: gen}
 	if err := c.authenticate(user, password, database, d.allowTrust.Load()); err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -96,18 +96,25 @@ func (d *Dialer) Dial(ctx context.Context, addr, user, password, database string
 // deadline, if it has one, for the rest of startup. A CancelRequest has to
 // go through here as well, so it's sent the way the session was.
 func (d *Dialer) Connect(ctx context.Context, addr string) (net.Conn, error) {
+	conn, _, err := d.connect(ctx, addr)
+	return conn, err
+}
+
+// connect is Connect, and also returns the generation of the backend_tls
+// settings the connection was made under.
+func (d *Dialer) connect(ctx context.Context, addr string) (net.Conn, uint64, error) {
+	cfg, gen := d.settings()
 	var nd net.Dialer
 	raw, err := nd.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("backend: dial %s: %w", addr, err)
+		return nil, 0, fmt.Errorf("backend: dial %s: %w", addr, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = raw.SetDeadline(deadline)
 	}
-	cfg := d.settings()
 	if cfg == nil || !cfg.WantsTLS() {
 		d.observe(addr, tlsNone)
-		return raw, nil
+		return raw, gen, nil
 	}
 	conn, err := d.negotiate(ctx, raw, addr, cfg)
 	if err != nil {
@@ -115,18 +122,18 @@ func (d *Dialer) Connect(ctx context.Context, addr string) (net.Conn, error) {
 		if d.obs != nil {
 			d.obs.BackendTLSFailed(addr)
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	return conn, nil
+	return conn, gen, nil
 }
 
-// settings returns the TLS settings in force for this dial, or nil for
-// plain TCP.
-func (d *Dialer) settings() *tlsconf.ClientConfig {
+// settings returns the TLS settings in force for this dial and their
+// generation, or nil for plain TCP.
+func (d *Dialer) settings() (*tlsconf.ClientConfig, uint64) {
 	if d.tls == nil {
-		return nil
+		return nil, 0
 	}
-	return d.tls.Current()
+	return d.tls.Snapshot()
 }
 
 // SetAllowTrust says whether a backend may let pgpilot in without any
@@ -231,6 +238,14 @@ func (c tlsConn) Close() error {
 		return nil // the timer got there first
 	}
 	return err
+}
+
+// Stale reports whether the backend_tls settings have changed since this
+// connection was dialed. A stale connection is still sound to finish what it
+// is doing, but it shouldn't be handed out again: the pool discards it on
+// acquire and on release, and the health poller redials.
+func (c *Conn) Stale() bool {
+	return c.tlsSrc != nil && c.tlsSrc.Generation() != c.tlsGen
 }
 
 // TLSState reports the TLS state of the connection, and false when it runs

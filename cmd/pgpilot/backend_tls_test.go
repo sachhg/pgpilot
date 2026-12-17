@@ -192,3 +192,42 @@ func TestReloader_SwapsBackendTLS(t *testing.T) {
 		t.Fatalf("a broken reload changed backend_tls.mode to %q", got)
 	}
 }
+
+// The health poller holds one connection across polls. A reload that
+// changes backend_tls makes it dial again under the new settings.
+func TestReloader_HealthPollerRedialsAfterBackendTLSChange(t *testing.T) {
+	ca := tlstest.NewCA(t, "backend-ca")
+	primary := tlsOnlyBackend(t, ca)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pgpilot.json")
+	writeBackendConfig(t, path, primary.Addr(), primary.Addr(), `{"mode": "require"}`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Replicas = nil
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	bs := newBackends(cfg, nil, log)
+	defer bs.mgr.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		bs.reg.Wait()
+	}()
+	bs.reg.Start(ctx, backendsFrom(cfg))
+	waitUntil(t, func() bool { return len(primary.Conns()) == 1 && bs.reg.Snapshot()[0].Healthy })
+	time.Sleep(100 * time.Millisecond) // a few polls, all on that one connection
+	if n := len(primary.Conns()); n != 1 {
+		t.Fatalf("the poller opened %d connections before the reload, want 1", n)
+	}
+
+	caFile := tlstest.WriteFile(t, dir, "ca.crt", ca.PEM)
+	writeBackendConfig(t, path, primary.Addr(), primary.Addr(),
+		fmt.Sprintf(`{"mode": "verify-full", "root_cert_file": %q}`, caFile))
+	rl := &reloader{path: path, log: log, backends: &fakeBackends{}, tlsMode: cfg.TLS.Mode, backendTLS: bs.tls}
+	rl.reload()
+	waitUntil(t, func() bool { return len(primary.Conns()) == 2 })
+	if !bs.reg.Snapshot()[0].Healthy {
+		t.Fatal("the redial marked the backend unhealthy")
+	}
+}

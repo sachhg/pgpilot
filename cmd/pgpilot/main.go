@@ -328,10 +328,11 @@ func (r *reloader) run(ctx context.Context, hup <-chan os.Signal) {
 // replica set moves, and the new backend_tls settings are in place before a
 // new replica is dialed.
 //
-// backend_tls, mode included, applies to the next backend connection.
-// Connections already open, pooled or held by the health poller, keep the
-// session they negotiated until they're closed. Unlike the client side, no
-// mode change leaves a hole: each connection is wholly old or wholly new.
+// backend_tls, mode included, applies to the next backend connection. When
+// it changed, every connection dialed under the old settings is retired:
+// idle pooled ones on their next acquire, ones a session holds when it hands
+// them back (so a transaction or a pinned session finishes on the connection
+// it started on), and the health poller's before its next poll.
 func (r *reloader) reload() {
 	cfg, err := config.Load(r.path)
 	if err != nil {
@@ -348,11 +349,15 @@ func (r *reloader) reload() {
 		r.log.Info("tls certificate reloaded", "cert_file", cfg.TLS.CertFile)
 	}
 	if cc := cfg.BackendTLS.ClientConfig(); r.backendTLS != nil && cc != nil {
-		if old := r.backendTLS.Current(); old != nil && old.Mode() != cc.Mode() {
-			r.log.Info("backend_tls mode changed; new backend connections use it, open ones keep theirs until they close",
-				"from", old.Mode(), "to", cc.Mode())
+		old := r.backendTLS.Current()
+		if r.backendTLS.Swap(cc) {
+			from := ""
+			if old != nil {
+				from = old.Mode()
+			}
+			r.log.Info("backend_tls changed; backend connections dialed under the old settings will be replaced as they come free",
+				"from", from, "to", cc.Mode())
 		}
-		r.backendTLS.Swap(cc)
 	}
 	if r.backendAuth != nil {
 		r.backendAuth.SetAllowTrust(cfg.BackendAuth.AllowTrust)

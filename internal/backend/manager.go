@@ -2,12 +2,17 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/pool"
 )
+
+// errStale turns away a pooled connection dialed under old backend_tls
+// settings, so the pool opens a new one instead.
+var errStale = errors.New("backend: dialed under old backend_tls settings")
 
 // PoolConfig sizes each per-(user, database, address) pool.
 type PoolConfig struct {
@@ -81,8 +86,14 @@ func (m *Manager) AcquireAt(ctx context.Context, user, database, addr string) (*
 }
 
 // ReleaseAt returns a connection to the pool for a specific backend address.
+// A connection dialed under backend_tls settings a reload has since replaced
+// is closed instead, so the pool refills under the new ones.
 func (m *Manager) ReleaseAt(user, database, addr string, c *Conn) {
 	if p := m.lookup(user, database, addr); p != nil {
+		if c.Stale() {
+			p.Discard(c)
+			return
+		}
 		p.Release(c)
 		return
 	}
@@ -175,7 +186,11 @@ func (m *Manager) poolFor(user, database, addr string) (*pool.Pool, error) {
 			return m.dialer.Dial(ctx, addr, user, password, database)
 		},
 		Ping: func(ctx context.Context, c pool.Conn) error {
-			return c.(*Conn).Ping(ctx)
+			conn := c.(*Conn)
+			if conn.Stale() {
+				return errStale
+			}
+			return conn.Ping(ctx)
 		},
 	})
 	if err != nil {

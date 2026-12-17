@@ -1,11 +1,13 @@
 package tlsconf
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 )
 
@@ -194,22 +196,94 @@ func verifyChain(roots *x509.CertPool) func(tls.ConnectionState) error {
 	}
 }
 
-// Client holds the backend TLS settings in force. A reload swaps in a new
-// ClientConfig, and every connection after that uses it. Connections already
-// open keep whatever they negotiated.
-type Client struct {
-	cur atomic.Pointer[ClientConfig]
+// Equal reports whether c and o would dial the same way: the same mode,
+// server name and minimum version, the same roots and the same client cert.
+// It compares what was loaded, so a CA file rewritten in place with new
+// contents counts as a change.
+func (c *ClientConfig) Equal(o *ClientConfig) bool {
+	if c == nil || o == nil {
+		return c == o
+	}
+	if c.mode != o.mode || c.serverName != o.serverName {
+		return false
+	}
+	if c.base == nil || o.base == nil {
+		return c.base == o.base
+	}
+	a, b := c.base, o.base
+	if a.MinVersion != b.MinVersion {
+		return false
+	}
+	if (a.RootCAs == nil) != (b.RootCAs == nil) || (a.RootCAs != nil && !a.RootCAs.Equal(b.RootCAs)) {
+		return false
+	}
+	return sameCertificates(a.Certificates, b.Certificates)
 }
 
-// NewClient returns a Client that starts out with cfg.
+func sameCertificates(a, b []tls.Certificate) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if len(a[i].Certificate) != len(b[i].Certificate) {
+			return false
+		}
+		for j := range a[i].Certificate {
+			if !bytes.Equal(a[i].Certificate[j], b[i].Certificate[j]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Client holds the backend TLS settings in force and a generation number
+// for them. A reload swaps in a new ClientConfig, and every connection after
+// that uses it. When the new settings differ from the old ones the
+// generation goes up, so connections dialed under the old settings can be
+// told apart and recycled.
+type Client struct {
+	mu  sync.Mutex // serializes Swap
+	cur atomic.Pointer[clientState]
+}
+
+type clientState struct {
+	cfg *ClientConfig
+	gen uint64
+}
+
+// NewClient returns a Client that starts out with cfg, at generation 0.
 func NewClient(cfg *ClientConfig) *Client {
 	c := &Client{}
-	c.Swap(cfg)
+	c.cur.Store(&clientState{cfg: cfg})
 	return c
 }
 
-// Swap puts cfg in force for new connections. It can't fail.
-func (c *Client) Swap(cfg *ClientConfig) { c.cur.Store(cfg) }
+// Swap puts cfg in force for new connections and reports whether it differs
+// from what was in force, in which case the generation goes up. It can't
+// fail.
+func (c *Client) Swap(cfg *ClientConfig) (changed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.cur.Load()
+	gen := old.gen
+	changed = !old.cfg.Equal(cfg)
+	if changed {
+		gen++
+	}
+	c.cur.Store(&clientState{cfg: cfg, gen: gen})
+	return changed
+}
 
 // Current returns the settings in force.
-func (c *Client) Current() *ClientConfig { return c.cur.Load() }
+func (c *Client) Current() *ClientConfig { return c.cur.Load().cfg }
+
+// Snapshot returns the settings in force and their generation, read
+// together.
+func (c *Client) Snapshot() (*ClientConfig, uint64) {
+	st := c.cur.Load()
+	return st.cfg, st.gen
+}
+
+// Generation returns the generation of the settings in force.
+func (c *Client) Generation() uint64 { return c.cur.Load().gen }

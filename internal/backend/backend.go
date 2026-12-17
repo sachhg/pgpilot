@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/sachhg/pgpilot/internal/scram"
+	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
 // protocolVersion3 is the PostgreSQL 3.0 protocol version.
@@ -31,6 +32,11 @@ type Conn struct {
 	params map[string]string
 	pid    uint32
 	key    uint32
+
+	// tlsSrc and tlsGen say which backend_tls settings this connection was
+	// dialed under, so Stale can tell when a reload changed them.
+	tlsSrc *tlsconf.Client
+	tlsGen uint64
 }
 
 // Close closes the underlying connection.

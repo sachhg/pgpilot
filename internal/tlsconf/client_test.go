@@ -157,3 +157,50 @@ func TestClient_Swap(t *testing.T) {
 		t.Fatal("Swap didn't take")
 	}
 }
+
+func TestClient_GenerationMovesOnlyOnChange(t *testing.T) {
+	dir := t.TempDir()
+	a, b := tlstest.NewCA(t, "a"), tlstest.NewCA(t, "b")
+	caFile := tlstest.WriteFile(t, dir, "ca.crt", a.PEM)
+	build := func(set ClientSettings) *ClientConfig {
+		t.Helper()
+		cfg, err := BuildClientConfig(set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	full := ClientSettings{Mode: ModeVerifyFull, RootCertFile: caFile}
+	c := NewClient(build(full))
+	if c.Generation() != 0 {
+		t.Fatalf("starting generation %d", c.Generation())
+	}
+	if c.Swap(build(full)) || c.Generation() != 0 {
+		t.Fatal("reloading the same settings moved the generation")
+	}
+	// The same path with new contents is a change.
+	tlstest.WriteFile(t, dir, "ca.crt", b.PEM)
+	if !c.Swap(build(full)) || c.Generation() != 1 {
+		t.Fatal("a rotated CA didn't move the generation")
+	}
+	for i, set := range []ClientSettings{
+		{Mode: ModeVerifyFull, RootCertFile: caFile, ServerName: "db"},
+		{Mode: ModeVerifyFull, RootCertFile: caFile, ServerName: "db", MinVersion: Version13},
+		{Mode: ModeRequire},
+		{Mode: ModeDisable},
+	} {
+		if !c.Swap(build(set)) || c.Generation() != uint64(i+2) {
+			t.Fatalf("change %d (%+v) didn't move the generation", i, set)
+		}
+	}
+	// A new client cert is a change too.
+	certA, certB := a.Client(t, "pgpilot"), a.Client(t, "pgpilot")
+	withCert := func(l tlstest.Leaf) ClientSettings {
+		return ClientSettings{Mode: ModeRequire, CertFile: tlstest.WriteFile(t, dir, "c.crt", l.CertPEM), KeyFile: tlstest.WriteFile(t, dir, "c.key", l.KeyPEM)}
+	}
+	c.Swap(build(withCert(certA)))
+	g := c.Generation()
+	if !c.Swap(build(withCert(certB))) || c.Generation() != g+1 {
+		t.Fatal("a rotated client cert didn't move the generation")
+	}
+}
