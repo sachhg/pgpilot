@@ -269,13 +269,14 @@ func startRoutingProxySize(t *testing.T, size int) int {
 		Users:    []config.User{{Name: pgUser, Password: pgPass}},
 		Fencing:  config.Fencing{Mode: config.FenceStrict},
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass},
+	dialer := backendDialer(t)
+	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass}, dialer,
 		backend.PoolConfig{MaxSize: size, AcquireTimeout: 5 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	reg := registry.New(registry.Config{Interval: 150 * time.Millisecond, Logger: log,
 		Dialer: func(dctx context.Context, addr string) (registry.Conn, error) {
-			c, err := backend.Dial(dctx, addr, pgUser, pgPass, pgUser)
+			c, err := dialer.Dial(dctx, addr, pgUser, pgPass, pgUser)
 			if err != nil {
 				return nil, err
 			}
