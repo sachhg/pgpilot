@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sachhg/pgpilot/internal/config"
 	"github.com/sachhg/pgpilot/internal/tlsconf/tlstest"
@@ -55,6 +56,51 @@ func TestLoad_TLSDefaults(t *testing.T) {
 	if c.TLS.Mode != config.TLSAllow {
 		t.Errorf("mode with a cert = %q, want %q", c.TLS.Mode, config.TLSAllow)
 	}
+	if c.TLS.ServerConfig() == nil {
+		t.Error("ServerConfig is nil with TLS on")
+	}
+
+	// A client CA with no mode means require, so cleartext clients can't
+	// skip the certificate check.
+	c, err = config.Load(writeConfig(t, tlsConfig(fmt.Sprintf(
+		`{"cert_file": %q, "key_file": %q, "client_ca_file": %q}`, f.cert, f.key, f.ca))))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.TLS.Mode != config.TLSRequire {
+		t.Errorf("mode with a client CA = %q, want %q", c.TLS.Mode, config.TLSRequire)
+	}
+
+	// An explicit disable keeps TLS off even with files named.
+	c, err = config.Load(writeConfig(t, tlsConfig(fmt.Sprintf(
+		`{"mode": "disable", "cert_file": %q, "key_file": %q}`, f.cert, f.key))))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.TLS.Mode != config.TLSDisable || c.TLS.ServerConfig() != nil {
+		t.Errorf("explicit disable: mode %q, server config %v", c.TLS.Mode, c.TLS.ServerConfig())
+	}
+}
+
+func TestLoad_AuthenticationTimeout(t *testing.T) {
+	c, err := config.Load(writeConfig(t, tlsConfig(`{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AuthenticationTimeout.Std() != 60*time.Second {
+		t.Errorf("default authentication_timeout = %v, want 60s", c.AuthenticationTimeout.Std())
+	}
+	body := `{"listen": "x:1", "primary": "y:2", "users": [{"name": "u", "password": "p"}], "authentication_timeout": "5s"}`
+	if c, err = config.Load(writeConfig(t, body)); err != nil {
+		t.Fatal(err)
+	}
+	if c.AuthenticationTimeout.Std() != 5*time.Second {
+		t.Errorf("authentication_timeout = %v, want 5s", c.AuthenticationTimeout.Std())
+	}
+	body = `{"listen": "x:1", "primary": "y:2", "users": [{"name": "u", "password": "p"}], "authentication_timeout": "-1s"}`
+	if _, err := config.Load(writeConfig(t, body)); err == nil {
+		t.Error("negative authentication_timeout accepted")
+	}
 }
 
 func TestLoad_TLSValid(t *testing.T) {
@@ -73,14 +119,20 @@ func TestLoad_TLSValid(t *testing.T) {
 func TestLoad_TLSInvalid(t *testing.T) {
 	f := writeTLSFiles(t)
 	cases := map[string]struct{ section, wantErr string }{
-		"require without a cert": {`{"mode": "require"}`, "needs tls.cert_file"},
-		"allow without a cert":   {`{"mode": "allow"}`, "needs tls.cert_file"},
-		"cert without a key":     {fmt.Sprintf(`{"cert_file": %q}`, f.cert), "needs tls.cert_file and tls.key_file"},
+		"require without a cert": {`{"mode": "require"}`, "cert_file and tls.key_file are both required"},
+		"allow without a cert":   {`{"mode": "allow"}`, "cert_file and tls.key_file are both required"},
+		"cert without a key":     {fmt.Sprintf(`{"cert_file": %q}`, f.cert), "cert_file and tls.key_file are both required"},
 		"unknown mode":           {fmt.Sprintf(`{"mode": "prefer", "cert_file": %q, "key_file": %q}`, f.cert, f.key), "tls.mode"},
 		"unreadable cert":        {fmt.Sprintf(`{"cert_file": "/nonexistent/server.crt", "key_file": %q}`, f.key), "key pair"},
 		"mismatched key":         {fmt.Sprintf(`{"cert_file": %q, "key_file": %q}`, f.cert, f.otherKey), "key pair"},
 		"unreadable client CA":   {fmt.Sprintf(`{"cert_file": %q, "key_file": %q, "client_ca_file": "/nonexistent/ca.crt"}`, f.cert, f.key), "CA file"},
 		"old min_version":        {fmt.Sprintf(`{"cert_file": %q, "key_file": %q, "min_version": "1.0"}`, f.cert, f.key), "min_version"},
+		"client CA with allow":   {fmt.Sprintf(`{"mode": "allow", "cert_file": %q, "key_file": %q, "client_ca_file": %q}`, f.cert, f.key, f.ca), "client_ca_file needs tls.mode"},
+		// Settings without a cert must not quietly turn TLS off.
+		"key and CA, no cert": {fmt.Sprintf(`{"key_file": %q, "client_ca_file": %q, "min_version": "1.3"}`, f.key, f.ca), "both required"},
+		"only min_version":    {`{"min_version": "1.3"}`, "both required"},
+		// min_version is checked even with TLS off.
+		"bad min_version, disabled": {`{"mode": "disable", "min_version": "1.0"}`, "min_version"},
 	}
 	for name, tc := range cases {
 		_, err := config.Load(writeConfig(t, tlsConfig(tc.section)))
