@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bufio"
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/parser"
@@ -20,14 +21,19 @@ const dialFile = "internal/backend/dial.go"
 // forbidden lists, per import path, the names that open an outbound
 // connection. An empty list forbids the whole package.
 var forbidden = map[string][]string{
-	"net":                             {"Dial", "DialTimeout", "DialTCP", "DialIP", "DialUnix", "Dialer"},
-	"crypto/tls":                      {"Dial", "DialWithDialer", "Dialer", "Client"},
-	"database/sql":                    nil,
-	"github.com/jackc/pgx/v5":         nil,
-	"github.com/jackc/pgx/v5/pgconn":  nil,
-	"github.com/jackc/pgx/v5/pgxpool": nil,
-	"github.com/jackc/pgx/v5/stdlib":  nil,
-	"github.com/lib/pq":               nil,
+	"net":               {"Dial", "DialTimeout", "DialTCP", "DialIP", "DialUnix", "Dialer"},
+	"crypto/tls":        {"Dial", "DialWithDialer", "Dialer", "Client"},
+	"database/sql":      nil,
+	"github.com/lib/pq": nil,
+}
+
+// jackcPrefix covers pgx and every other jackc Postgres package. The binary
+// may only use the ones in jackcAllowed, which parse and build protocol
+// messages but never dial.
+const jackcPrefix = "github.com/jackc/pg"
+
+var jackcAllowed = map[string]bool{
+	"github.com/jackc/pgx/v5/pgproto3": true,
 }
 
 // TestEveryBackendDialGoesThroughDialer walks every package the pgpilot
@@ -38,6 +44,24 @@ var forbidden = map[string][]string{
 // cert check. This is the test that catches it.
 func TestEveryBackendDialGoesThroughDialer(t *testing.T) {
 	root, module := moduleRoot(t)
+	problems, seen := scanDialPaths(t, root, module)
+	for _, p := range problems {
+		t.Error(p)
+	}
+	// Make sure the walk really covered the packages that talk to backends.
+	for _, want := range []string{"/internal/backend", "/internal/registry", "/internal/proxy", "/internal/pool"} {
+		if !seen[module+want] {
+			t.Errorf("the walk from cmd/pgpilot never reached %s", want)
+		}
+	}
+}
+
+// scanDialPaths walks the packages reachable from cmd/pgpilot inside the
+// module at root and returns every forbidden dial it finds, plus the set of
+// packages it visited.
+func scanDialPaths(t *testing.T, root, module string) ([]string, map[string]bool) {
+	t.Helper()
+	var problems []string
 	seen := map[string]bool{}
 	queue := []string{module + "/cmd/pgpilot"}
 	fset := token.NewFileSet()
@@ -53,32 +77,31 @@ func TestEveryBackendDialGoesThroughDialer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", pkg, err)
 		}
-		for _, imp := range bp.Imports {
-			if imp == module || strings.HasPrefix(imp, module+"/") {
-				queue = append(queue, imp)
-			}
-		}
-		for _, name := range bp.GoFiles {
+		// Every non-test file, including cgo files and files this platform's
+		// build tags leave out, so a dial behind a linux-only tag still shows.
+		files := append(append(append([]string{}, bp.GoFiles...), bp.CgoFiles...), bp.IgnoredGoFiles...)
+		for _, name := range files {
 			path := filepath.Join(dir, name)
 			rel, _ := filepath.Rel(root, path)
-			if filepath.ToSlash(rel) == dialFile {
-				continue
-			}
 			f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
 			if err != nil {
 				t.Fatal(err)
 			}
+			for _, imp := range f.Imports {
+				ip, _ := strconv.Unquote(imp.Path.Value)
+				if ip == module || strings.HasPrefix(ip, module+"/") {
+					queue = append(queue, ip)
+				}
+			}
+			if filepath.ToSlash(rel) == dialFile {
+				continue
+			}
 			for _, bad := range dialsIn(fset, f) {
-				t.Errorf("%s: %s opens a connection itself; dial backends through backend.Dialer so backend_tls applies", rel, bad)
+				problems = append(problems, fmt.Sprintf("%s: %s opens a connection itself; dial backends through backend.Dialer so backend_tls applies", rel, bad))
 			}
 		}
 	}
-	// Make sure the walk really covered the packages that talk to backends.
-	for _, want := range []string{"/internal/backend", "/internal/registry", "/internal/proxy", "/internal/pool"} {
-		if !seen[module+want] {
-			t.Errorf("the walk from cmd/pgpilot never reached %s", want)
-		}
-	}
+	return problems, seen
 }
 
 // dialsIn returns the forbidden uses in f, each as "pkg.Name at line N".
@@ -87,17 +110,28 @@ func dialsIn(fset *token.FileSet, f *ast.File) []string {
 	var out []string
 	for _, imp := range f.Imports {
 		path, _ := strconv.Unquote(imp.Path.Value)
+		at := " at " + fset.Position(imp.Pos()).String()
+		if strings.HasPrefix(path, jackcPrefix) && !jackcAllowed[path] {
+			out = append(out, "importing "+path+at)
+			continue
+		}
 		names, ok := forbidden[path]
 		if !ok {
 			continue
 		}
 		if names == nil {
-			out = append(out, "importing "+path+" at "+fset.Position(imp.Pos()).String())
+			out = append(out, "importing "+path+at)
 			continue
 		}
 		name := filepath.Base(path)
 		if imp.Name != nil {
 			name = imp.Name.Name
+		}
+		if name == "." {
+			// A dot import makes Dial a bare name this check can't tie back
+			// to its package, so it's refused outright.
+			out = append(out, "dot-importing "+path+at)
+			continue
 		}
 		local[name] = path
 	}
@@ -176,12 +210,63 @@ func ok() { stdnet.Listen("tcp", ":0"); stdnet.SplitHostPort("a:1") }
 	}
 
 	f, err = parser.ParseFile(fset, "y.go", `package y
-import _ "github.com/jackc/pgx/v5/pgconn"
+import (
+	_ "github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgconn"
+	_ "github.com/jackc/pgx/v5/pgproto3"
+)
 `, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := dialsIn(fset, f); len(got) != 1 {
-		t.Fatalf("found %v, want the pgconn import", got)
+	if got := dialsIn(fset, f); len(got) != 3 {
+		t.Fatalf("found %v, want the three jackc imports other than pgproto3", got)
+	}
+}
+
+func TestDialsIn_SpotsDotImports(t *testing.T) {
+	fset := token.NewFileSet()
+	for _, src := range []string{
+		"package x\nimport . \"net\"\nfunc a() { Dial(\"tcp\", \"db:5432\") }\n",
+		"package x\nimport . \"crypto/tls\"\nfunc a() { Client(nil, nil) }\n",
+	} {
+		f, err := parser.ParseFile(fset, "x.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := dialsIn(fset, f); len(got) == 0 {
+			t.Errorf("dot import not spotted in:\n%s", src)
+		}
+	}
+}
+
+// Files a build tag leaves out on this platform, and cgo files, still get
+// checked, and so do the packages only they import.
+func TestScanDialPaths_CoversTaggedOutAndCgoFiles(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, src string) {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/m\n\ngo 1.22\n")
+	write("cmd/pgpilot/main.go", "package main\n\nimport _ \"example.com/m/internal/a\"\n\nfunc main() {}\n")
+	write("internal/a/a.go", "package a\n")
+	write("internal/a/a_never.go", "//go:build pgpilot_never\n\npackage a\n\nimport (\n\t\"net\"\n\n\t_ \"example.com/m/internal/b\"\n)\n\nfunc f() { _, _ = net.Dial(\"tcp\", \"db:5432\") }\n")
+	write("internal/a/a_cgo.go", "package a\n\n// int x;\nimport \"C\"\n\nimport \"crypto/tls\"\n\nvar _ = tls.Client\n")
+	write("internal/b/b.go", "package b\n\nimport _ \"github.com/jackc/pgx/v5/pgconn\"\n")
+
+	problems, seen := scanDialPaths(t, root, "example.com/m")
+	if !seen["example.com/m/internal/b"] {
+		t.Error("didn't follow an import that only a tagged-out file has")
+	}
+	if len(problems) != 3 {
+		t.Fatalf("found %d problems, want the tagged-out dial, the cgo file's tls.Client and the pgconn import:\n%s",
+			len(problems), strings.Join(problems, "\n"))
 	}
 }
