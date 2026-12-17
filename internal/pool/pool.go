@@ -150,6 +150,9 @@ func (p *Pool) Acquire(ctx context.Context) (Conn, error) {
 		p.mu.Unlock()
 
 		c, err := p.waitFor(ctx, w, deadline)
+		if err == errSlotFreed {
+			continue // a connection was discarded; open one in its place
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -190,6 +193,9 @@ func (p *Pool) waitFor(ctx context.Context, w chan Conn, deadline time.Time) (Co
 		if c == nil {
 			return nil, ErrClosed
 		}
+		if _, ok := c.(slotFreed); ok {
+			return nil, errSlotFreed
+		}
 		return c, nil
 	case <-timeout:
 		return nil, p.abandonWaiter(w, ErrTimeout)
@@ -211,7 +217,19 @@ func (p *Pool) abandonWaiter(w chan Conn, err error) error {
 		}
 	}
 	p.mu.Unlock()
-	if c := <-w; c != nil {
+	c := <-w
+	if _, ok := c.(slotFreed); ok {
+		// Pass the freed slot on to the next waiter, if there is one.
+		p.mu.Lock()
+		if !p.closed && len(p.waiters) > 0 {
+			next := p.waiters[0]
+			p.waiters = p.waiters[1:]
+			next <- c
+		}
+		p.mu.Unlock()
+		return err
+	}
+	if c != nil {
 		p.Release(c)
 	}
 	return err
@@ -248,9 +266,25 @@ func (p *Pool) Discard(c Conn) {
 	}
 	p.mu.Lock()
 	p.open--
+	// The slot is free now. A waiter would otherwise sit until its timeout,
+	// since only Release hands out connections, so wake one to open a new
+	// connection itself.
+	if !p.closed && len(p.waiters) > 0 {
+		w := p.waiters[0]
+		p.waiters = p.waiters[1:]
+		w <- slotFreed{}
+	}
 	p.mu.Unlock()
 	_ = c.Close()
 }
+
+// slotFreed is what Discard hands a waiter: not a connection, just word
+// that there's room to open one.
+type slotFreed struct{}
+
+func (slotFreed) Close() error { return nil }
+
+var errSlotFreed = errors.New("pool: slot freed")
 
 // Close drains the pool: it closes every idle connection, wakes waiters with
 // ErrClosed, and rejects further Acquire calls. Connections still handed out are

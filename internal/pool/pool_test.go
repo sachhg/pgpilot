@@ -335,3 +335,37 @@ func TestConcurrent_NeverExceedsMaxSize(t *testing.T) {
 		t.Errorf("created %d exceeds MaxSize %d", f.count(), maxSize)
 	}
 }
+
+// A waiter at capacity gets the slot a Discard frees, instead of sitting
+// until its timeout.
+func TestDiscard_WakesAWaiter(t *testing.T) {
+	f := &factory{}
+	p, _ := pool.New(pool.Config{MaxSize: 1, AcquireTimeout: 5 * time.Second, New: f.New})
+	defer p.Close()
+
+	c1, _ := p.Acquire(context.Background())
+	got := make(chan error, 1)
+	go func() {
+		_, err := p.Acquire(context.Background())
+		got <- err
+	}()
+	for p.Stats().Waiters == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	p.Discard(c1)
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatalf("waiter: %v", err)
+		}
+		if took := time.Since(start); took > time.Second {
+			t.Fatalf("waiter took %v after the discard", took)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a discard didn't wake the waiter")
+	}
+	if f.count() != 2 {
+		t.Errorf("created %d, want 2", f.count())
+	}
+}
