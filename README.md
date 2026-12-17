@@ -190,10 +190,13 @@ section:
 - The cert, key and CA are loaded at startup, so a missing file or a key that
   doesn't match the cert stops pgpilot from starting. `SIGHUP` reloads them,
   so a rotated cert applies to the next connection without a restart. Changing
-  `mode` needs a restart.
+  the TLS mode (including adding `client_ca_file` without a `mode`, which
+  makes it `require`) needs a restart: a reload that would change it is
+  turned down whole, replicas included, with an error in the log.
 - `authentication_timeout` (top level, default `"60s"` like Postgres) is how
   long a client gets for the TLS handshake, the StartupMessage and SCRAM. A
-  client that stalls past it is dropped.
+  client that stalls past it is dropped. `SIGHUP` applies a new value to the
+  next connection.
 
 On the client side, the usual libpq `sslmode` values work:
 

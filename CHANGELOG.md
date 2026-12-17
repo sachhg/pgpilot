@@ -43,16 +43,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `allow` (TLS for clients that ask, cleartext for the rest) or `require`
   (cleartext clients get `FATAL 28000` before auth). Left out, the mode is
   `require` with a client CA, `allow` with any other TLS setting and
-  `disable` with none; `allow` with a client CA is an error. SSLRequest gets `S` and a TLS handshake, and
-  PostgreSQL 17's `sslnegotiation=direct` works too, with ALPN `postgresql`.
-  GSSENCRequest still gets `N`. Bad cert files fail at startup, and `SIGHUP`
-  reloads the cert, key and client CA without a restart. New metrics
-  `pgpilot_client_tls_sessions_total{version}` and
-  `pgpilot_client_tls_handshake_failures_total`. The SCRAM server now also
-  accepts the gs2 header `y,,`, which libpq sends over TLS when the server
-  only offers SCRAM-SHA-256, and still refuses an authzid.
+  `disable` with none; `allow` with a client CA is an error. SSLRequest gets
+  `S` and a TLS handshake, and PostgreSQL 17's `sslnegotiation=direct` works
+  too, with ALPN `postgresql`. GSSENCRequest still gets `N`. Bad cert files
+  fail at startup, and `SIGHUP` reloads the cert, key and client CA without a
+  restart. A reload that would change the TLS mode is turned down whole and
+  asks for a restart. New metrics `pgpilot_client_tls_sessions_total{version}`
+  and `pgpilot_client_tls_handshake_failures_total`. The SCRAM server now
+  also accepts the gs2 header `y,,`, which libpq sends over TLS when the
+  server only offers SCRAM-SHA-256, and still refuses an authzid. Rationale
+  in `docs/adr/0015-client-tls.md`.
 - `authentication_timeout` (default 60s, like Postgres) bounds the TLS
-  handshake, the StartupMessage and SCRAM. A client that stalls is dropped. Rationale in `docs/adr/0015-client-tls.md`.
+  handshake, the StartupMessage and SCRAM. A client that stalls is dropped.
+  `SIGHUP` applies a new value to the next connection.
 
 ### Changed
 

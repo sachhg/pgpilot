@@ -97,9 +97,16 @@ reconfigure replicas; it now also reloads TLS. The reload is all or nothing:
 `config.Load` reads and checks every file and builds the `tls.Config`, and the
 reload swaps in that exact object, TLS first, then the replica set. Nothing
 after Load can fail, so a reload that doesn't load changes nothing and keeps
-the old cert. Changing `mode` still needs a restart, since going from
+the old cert. Changing the mode still needs a restart, since going from
 `disable` to `allow` would need a cert the proxy never loaded, and that case
-isn't worth the extra plumbing.
+isn't worth the extra plumbing. A reload whose config resolves to a different
+mode is turned down whole, backends included, with an error asking for a
+restart. Applying the rest would pair new TLS settings with the old mode:
+adding `client_ca_file` to a process running `allow` resolves to `require`,
+and swapping in the client CA while the proxy still takes cleartext under
+`allow` is exactly the hole the `allow` plus client CA check closes at
+startup. `authentication_timeout` is read per connection, so a reload changes
+it for the next client.
 
 **Accept cleartext cancels in `require` mode.** A CancelRequest is read like
 any other startup packet, over TLS or not, and it's checked before the
