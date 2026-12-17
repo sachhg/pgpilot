@@ -71,10 +71,8 @@ func run(args []string) error {
 		return err
 	}
 	var clientTLS *tlsconf.Server
-	if cfg.TLS.Mode != config.TLSDisable {
-		if clientTLS, err = tlsconf.NewServer(cfg.TLS.Settings()); err != nil {
-			return err
-		}
+	if sc := cfg.TLS.ServerConfig(); sc != nil {
+		clientTLS = tlsconf.NewServerFromConfig(sc)
 	}
 	users := make(map[string]string, len(cfg.Users))
 	for _, u := range cfg.Users {
@@ -282,24 +280,23 @@ func (r *reloader) run(ctx context.Context, hup <-chan os.Signal) {
 	}
 }
 
-// reload loads the config once. A config that doesn't load (including a cert
-// that doesn't load) changes nothing.
+// reload loads the config once. Load reads and checks everything, the TLS
+// files included, before anything changes, and nothing after it can fail, so
+// a reload is all or nothing. TLS goes first so the new cert is in service
+// by the time the replica set moves.
 func (r *reloader) reload() {
 	cfg, err := config.Load(r.path)
 	if err != nil {
 		r.log.Warn("config reload failed", "error", err)
 		return
 	}
-	r.backends.Reconfigure(backendsFrom(cfg))
 	if cfg.TLS.Mode != r.tlsMode {
 		r.log.Warn("tls.mode changed; restart pgpilot to apply it", "running", r.tlsMode, "config", cfg.TLS.Mode)
 	}
-	if r.tls != nil && cfg.TLS.Mode != config.TLSDisable {
-		if err := r.tls.Reload(cfg.TLS.Settings()); err != nil {
-			r.log.Warn("tls reload failed, keeping the old certificate", "error", err)
-		} else {
-			r.log.Info("tls certificate reloaded", "cert_file", cfg.TLS.CertFile)
-		}
+	if sc := cfg.TLS.ServerConfig(); r.tls != nil && sc != nil {
+		r.tls.Swap(sc)
+		r.log.Info("tls certificate reloaded", "cert_file", cfg.TLS.CertFile)
 	}
+	r.backends.Reconfigure(backendsFrom(cfg))
 	r.log.Info("config reloaded", "replicas", len(cfg.Replicas))
 }

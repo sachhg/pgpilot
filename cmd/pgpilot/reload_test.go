@@ -20,13 +20,18 @@ import (
 	"github.com/sachhg/pgpilot/internal/tlsconf/tlstest"
 )
 
-// fakeBackends records the backend sets a reload hands it.
+// fakeBackends records the backend sets a reload hands it, and runs onCall
+// at the moment of each one.
 type fakeBackends struct {
-	mu   sync.Mutex
-	sets [][]registry.Backend
+	mu     sync.Mutex
+	sets   [][]registry.Backend
+	onCall func()
 }
 
 func (f *fakeBackends) Reconfigure(b []registry.Backend) {
+	if f.onCall != nil {
+		f.onCall()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sets = append(f.sets, b)
@@ -38,10 +43,9 @@ func (f *fakeBackends) count() int {
 	return len(f.sets)
 }
 
-// servedSerial runs a TLS handshake against cfg and returns the serial number
-// of the certificate the server presented.
-func servedSerial(t *testing.T, cfg *tls.Config, ca *tlstest.CA) string {
-	t.Helper()
+// serial runs a TLS handshake against cfg and returns the serial number of
+// the certificate the server presented.
+func serial(cfg *tls.Config, ca *tlstest.CA) (string, error) {
 	a, b := net.Pipe()
 	defer func() { _ = a.Close() }()
 	defer func() { _ = b.Close() }()
@@ -49,9 +53,18 @@ func servedSerial(t *testing.T, cfg *tls.Config, ca *tlstest.CA) string {
 	c := tls.Client(a, &tls.Config{RootCAs: ca.Pool(), ServerName: "localhost"})
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := c.Handshake(); err != nil {
+		return "", err
+	}
+	return c.ConnectionState().PeerCertificates[0].SerialNumber.String(), nil
+}
+
+func servedSerial(t *testing.T, cfg *tls.Config, ca *tlstest.CA) string {
+	t.Helper()
+	s, err := serial(cfg, ca)
+	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
-	return c.ConnectionState().PeerCertificates[0].SerialNumber.String()
+	return s
 }
 
 func TestReloader_SIGHUPReloadsTheCertificate(t *testing.T) {
@@ -74,13 +87,14 @@ func TestReloader_SIGHUPReloadsTheCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := tlsconf.NewServer(cfg.TLS.Settings())
-	if err != nil {
-		t.Fatal(err)
-	}
-	tlsCfg := srv.Config() // what the proxy holds for its whole life
+	srv := tlsconf.NewServerFromConfig(cfg.TLS.ServerConfig()) // as main does
+	tlsCfg := srv.Config()                                     // what the proxy holds for its whole life
 
+	// TLS is swapped before the backends move: by the time Reconfigure runs,
+	// the new cert is already what clients get.
+	var servedAtReconfigure string
 	backends := &fakeBackends{}
+	backends.onCall = func() { servedAtReconfigure, _ = serial(tlsCfg, ca) }
 	rl := &reloader{
 		path: cfgPath, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		backends: backends, tls: srv, tlsMode: cfg.TLS.Mode,
@@ -102,12 +116,16 @@ func TestReloader_SIGHUPReloadsTheCertificate(t *testing.T) {
 	waitUntil(t, func() bool { return backends.count() == 1 })
 	waitUntil(t, func() bool { return servedSerial(t, tlsCfg, ca) == second.Cert.SerialNumber.String() })
 
-	// A half-written rotation (key doesn't match) fails the whole reload and
-	// the second cert stays in service.
+	if servedAtReconfigure != second.Cert.SerialNumber.String() {
+		t.Errorf("backends moved while the old cert was still served")
+	}
+
+	// A half-written rotation (the key doesn't match) fails the whole reload:
+	// neither the cert nor the backends change. reload runs synchronously
+	// here, so there's no waiting on a goroutine to find out.
 	third := ca.Server(t, "localhost")
 	tlstest.WriteFile(t, dir, "server.crt", third.CertPEM)
-	hup <- syscall.SIGHUP
-	time.Sleep(100 * time.Millisecond)
+	rl.reload()
 	if backends.count() != 1 {
 		t.Fatal("a reload with a broken key pair still reconfigured the backends")
 	}
