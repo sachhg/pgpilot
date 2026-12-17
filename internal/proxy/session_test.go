@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"testing"
@@ -24,7 +25,7 @@ func TestNegotiateStartup_RefusesSSLThenReturnsStartup(t *testing.T) {
 	}
 	resCh := make(chan result, 1)
 	go func() {
-		pkt, err := sess.negotiateStartup()
+		pkt, err := sess.negotiateStartup(context.Background())
 		resCh <- result{pkt, err}
 	}()
 
@@ -65,7 +66,7 @@ func TestNegotiateStartup_RefusesGSSThenSSL(t *testing.T) {
 	resCh := make(chan startupPacket, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		pkt, err := sess.negotiateStartup()
+		pkt, err := sess.negotiateStartup(context.Background())
 		if err != nil {
 			errCh <- err
 			return
@@ -108,7 +109,7 @@ func TestNegotiateStartup_ClientClosesEarly(t *testing.T) {
 	sess := &session{client: serverEnd}
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := sess.negotiateStartup()
+		_, err := sess.negotiateStartup(context.Background())
 		errCh <- err
 	}()
 	_ = clientEnd.Close()

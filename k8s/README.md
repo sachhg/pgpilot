@@ -32,6 +32,42 @@ the whole file is a **Secret** (not a ConfigMap), mounted read-only at
 Manage this Secret with your real secret tooling (sealed-secrets, SOPS, an
 external secrets operator). Don't commit credentials.
 
+## TLS
+
+pgpilot can run TLS with clients. Put the cert and key in a TLS Secret (or let
+cert-manager write one):
+
+```sh
+kubectl -n pgpilot create secret tls pgpilot-tls --cert=server.crt --key=server.key
+```
+
+[`deployment.yaml`](deployment.yaml) already mounts `pgpilot-tls` at
+`/etc/pgpilot-tls` (it's marked optional, so the pod starts without it). Then
+add a `tls` section to the config in [`secret.yaml`](secret.yaml):
+
+```json
+"tls": {
+  "mode": "require",
+  "cert_file": "/etc/pgpilot-tls/tls.crt",
+  "key_file": "/etc/pgpilot-tls/tls.key"
+}
+```
+
+`require` turns away clients that don't use TLS; `allow` takes both. For
+`sslmode=verify-full`, the cert has to name the host clients connect to, for
+example `pgpilot.pgpilot.svc.cluster.local`. For mutual TLS, add the client CA
+to the Secret (as `ca.crt`) and set `"client_ca_file":
+"/etc/pgpilot-tls/ca.crt"`. That needs `"mode": "require"`; pgpilot won't
+start with a client CA in `allow` mode.
+
+To rotate the cert, update the Secret, wait for the kubelet to refresh the
+mounted files (up to a minute or so), and send pgpilot `SIGHUP`. It picks up
+the new cert for new connections without dropping the old ones. If the new
+files don't load, it keeps the old cert and logs a warning. The image is
+distroless, so there's no `kill` inside it: send the signal from an ephemeral
+debug container that targets the `pgpilot` container and runs as the same
+user (65532), or roll the Deployment if dropping sessions is fine.
+
 ## Apply
 
 ```sh
@@ -45,7 +81,8 @@ Clients then connect to `pgpilot.pgpilot.svc.cluster.local:5432`.
 
 ## What the manifests set
 
-- **Deployment**: two replicas; the config Secret mounted read-only; a
+- **Deployment**: two replicas; the config Secret and the optional
+  `pgpilot-tls` Secret mounted read-only; a
   liveness probe on the TCP listener and a readiness probe on `/metrics`;
   a locked-down security context (non-root, read-only root filesystem, all
   capabilities dropped, `RuntimeDefault` seccomp); and CPU/memory
@@ -64,8 +101,7 @@ add a `ServiceMonitor` that selects `app.kubernetes.io/name: pgpilot` on the
 ## Notes
 
 - Reloading the replica set: `SIGHUP` makes pgpilot re-read its config. Update
-  the Secret and send the signal (e.g. `kubectl exec` a `kill -HUP 1`), or roll
-  the Deployment.
-- pgpilot refuses TLS for now, so clients have to allow a cleartext connection
-  (`sslmode=prefer` falls back on its own). If you need TLS, terminate it at a
-  sidecar or the mesh.
+  the Secret and send the signal (from a debug container, as in the TLS
+  section), or roll the Deployment.
+- pgpilot talks to the backends in cleartext for now, so keep that traffic on a
+  network you trust.

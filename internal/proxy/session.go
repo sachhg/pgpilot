@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -37,6 +39,8 @@ const (
 // (user, database), and relays protocol messages between them, returning the
 // backend to the pool when the client disconnects cleanly.
 type session struct {
+	// client starts out as the TCP connection and becomes the TLS connection
+	// once a handshake succeeds.
 	client   net.Conn
 	cfg      *config.Config
 	manager  *backend.Manager
@@ -45,6 +49,16 @@ type session struct {
 	metrics  *metrics.Metrics
 	log      *slog.Logger
 	tracker  *protocol.TxTracker
+
+	// tlsConfig is nil when TLS is off, and then every SSLRequest gets N.
+	tlsConfig *tls.Config
+	// tlsMode is config.TLSDisable, TLSAllow or TLSRequire.
+	tlsMode string
+	// encrypted reports whether client is running TLS.
+	encrypted bool
+	// authTimeout bounds everything up to AuthenticationOk. Zero means no
+	// limit.
+	authTimeout time.Duration
 
 	// in buffers everything read from the client after startup. Routing peeks
 	// at it to find extended-protocol batches the client has already
@@ -61,14 +75,31 @@ const clientReadBuffer = 16 << 10
 func (s *session) serve(ctx context.Context) error {
 	defer func() { _ = s.client.Close() }()
 
-	pkt, err := s.negotiateStartup()
+	// Nothing else watches ctx until the client is authenticated, so close
+	// the TCP connection on shutdown to unblock a startup read or a TLS
+	// handshake. It's the raw connection on purpose: s.client changes once TLS
+	// is up, and this runs on another goroutine.
+	raw := s.client
+	stopStartup := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stopStartup()
+	// Like Postgres's authentication_timeout: a client gets this long for the
+	// TLS handshake, the StartupMessage and SCRAM together. The deadline is
+	// on the TCP connection, so it covers reads and writes under TLS too.
+	if s.authTimeout > 0 {
+		_ = raw.SetDeadline(time.Now().Add(s.authTimeout))
+	}
+
+	pkt, err := s.negotiateStartup(ctx)
 	if err != nil {
 		return fmt.Errorf("startup negotiation: %w", err)
 	}
 	if pkt.isCancelRequest() {
 		// Cancel requests cannot yet be mapped to a pooled backend; ignore.
-		s.log.Debug("ignoring unsupported cancel request")
+		s.log.Debug("ignoring unsupported cancel request", "tls", s.encrypted)
 		return nil
+	}
+	if s.tlsMode == config.TLSRequire && !s.encrypted {
+		return s.reject("28000", "pgpilot requires TLS: connect with sslmode=require or stricter")
 	}
 
 	params, err := parseStartupParams(pkt)
@@ -93,6 +124,8 @@ func (s *session) serve(ctx context.Context) error {
 	if err := s.authenticateClient(clientBackend, u.Password); err != nil {
 		return err
 	}
+	stopStartup()
+	_ = raw.SetDeadline(time.Time{})
 
 	be, err := s.manager.Acquire(ctx, user, database)
 	if err != nil {
@@ -130,7 +163,7 @@ func (s *session) authenticateClient(be *pgproto3.Backend, password string) erro
 		return fmt.Errorf("send AuthenticationSASL: %w", err)
 	}
 
-	srv, err := scram.NewServer(password)
+	srv, err := scram.NewServer(password, false) // pgpilot only offers SCRAM-SHA-256
 	if err != nil {
 		return err
 	}
@@ -498,22 +531,74 @@ func (s *session) trackBackend(msgType byte, body []byte) error {
 	return nil
 }
 
-// negotiateStartup answers any SSLRequest/GSSENCRequest with a refusal until the
-// client sends a real startup (or cancel) packet, which it returns.
-func (s *session) negotiateStartup() (startupPacket, error) {
+// negotiateStartup reads startup packets until the client sends a
+// StartupMessage or CancelRequest, and returns that packet. On the way it
+// answers an SSLRequest with S and runs the TLS handshake (or with N when TLS
+// is off), answers a GSSENCRequest with N, and accepts a direct TLS
+// ClientHello in place of an SSLRequest. Like PostgreSQL, it takes at most one
+// of each request per connection and none once TLS is up, and drops a client
+// that sends more.
+func (s *session) negotiateStartup(ctx context.Context) (startupPacket, error) {
+	var first [1]byte
+	if _, err := io.ReadFull(s.client, first[:]); err != nil {
+		return startupPacket{}, err
+	}
+	sslDone, gssDone := false, false
+	r := io.MultiReader(bytes.NewReader(first[:]), s.client)
+	if first[0] == tlsHandshakeRecord {
+		if s.tlsConfig == nil {
+			return startupPacket{}, errors.New("direct TLS connection, but TLS is off")
+		}
+		if err := s.startTLS(ctx, &prefixConn{Conn: s.client, prefix: first[:]}, true); err != nil {
+			return startupPacket{}, err
+		}
+		sslDone, gssDone = true, true
+		r = s.client
+	}
+
 	for {
-		pkt, err := readStartupPacket(s.client)
+		pkt, err := readStartupPacket(r)
 		if err != nil {
 			return startupPacket{}, err
 		}
-		if pkt.isSSLRequest() || pkt.isGSSEncRequest() {
-			if _, err := s.client.Write([]byte{sslNotSupported}); err != nil {
-				return startupPacket{}, fmt.Errorf("write ssl refusal: %w", err)
+		switch {
+		case pkt.isSSLRequest() && !sslDone:
+			sslDone = true
+			if err := s.answerSSLRequest(ctx); err != nil {
+				return startupPacket{}, err
 			}
-			continue
+			// Postgres takes no GSSENCRequest once TLS is up either.
+			gssDone = gssDone || s.encrypted
+		case pkt.isGSSEncRequest() && !gssDone:
+			gssDone = true
+			if _, err := s.client.Write([]byte{sslNotSupported}); err != nil {
+				return startupPacket{}, fmt.Errorf("write gss refusal: %w", err)
+			}
+		case pkt.isSSLRequest() || pkt.isGSSEncRequest():
+			// Postgres treats a repeated request as an unknown protocol
+			// version, and so does pgpilot, down to the wording.
+			return startupPacket{}, s.reject("0A000", fmt.Sprintf(
+				"unsupported frontend protocol %d.%d: server supports 3.0 to 3.0", pkt.code>>16, pkt.code&0xffff))
+		default:
+			return pkt, nil
 		}
-		return pkt, nil
+		r = s.client
 	}
+}
+
+// answerSSLRequest answers an SSLRequest: N when TLS is off, or S and then
+// the TLS handshake.
+func (s *session) answerSSLRequest(ctx context.Context) error {
+	if s.tlsConfig == nil {
+		if _, err := s.client.Write([]byte{sslNotSupported}); err != nil {
+			return fmt.Errorf("write ssl refusal: %w", err)
+		}
+		return nil
+	}
+	if _, err := s.client.Write([]byte{sslSupported}); err != nil {
+		return fmt.Errorf("write ssl acceptance: %w", err)
+	}
+	return s.startTLS(ctx, s.client, false)
 }
 
 // reject sends a FATAL ErrorResponse to the client and returns an error.

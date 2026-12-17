@@ -6,12 +6,14 @@ package config
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/router"
+	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
 // Config is the top-level pgpilot configuration.
@@ -25,6 +27,59 @@ type Config struct {
 	Fencing       Fencing       `json:"fencing"`
 	Routing       Routing       `json:"routing"`
 	Observability Observability `json:"observability"`
+	TLS           TLS           `json:"tls"`
+	// AuthenticationTimeout bounds how long a client has to get through
+	// startup: the TLS handshake, the StartupMessage and SCRAM. Like
+	// Postgres's authentication_timeout it defaults to 60s.
+	AuthenticationTimeout Duration `json:"authentication_timeout"`
+}
+
+// TLS-mode values.
+const (
+	// TLSDisable answers every SSLRequest with N, so clients stay in cleartext.
+	TLSDisable = "disable"
+	// TLSAllow runs TLS for clients that ask for it and lets the rest connect
+	// in cleartext.
+	TLSAllow = "allow"
+	// TLSRequire runs TLS for clients that ask for it and turns away cleartext
+	// StartupMessages with SQLSTATE 28000 before authentication.
+	TLSRequire = "require"
+)
+
+// TLS configures TLS between clients and pgpilot.
+type TLS struct {
+	// Mode is "disable", "allow" or "require". Left empty, it's "require"
+	// when ClientCAFile is set, "allow" when any other TLS setting is, and
+	// "disable" when none is.
+	Mode string `json:"mode"`
+	// CertFile and KeyFile are the PEM certificate chain and private key
+	// pgpilot presents to clients.
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
+	// ClientCAFile, when set, turns on mutual TLS: every client has to present
+	// a certificate signed by one of these CAs. It only works with "require",
+	// since "allow" would let cleartext clients skip the check.
+	ClientCAFile string `json:"client_ca_file"`
+	// MinVersion is the oldest TLS version accepted, "1.2" (default) or "1.3".
+	MinVersion string `json:"min_version"`
+
+	// server is the tls.Config built from the files while validating, so a
+	// reload puts in service exactly what it checked.
+	server *tls.Config
+}
+
+// ServerConfig returns the server TLS config built when the config was
+// loaded, or nil when TLS is off (or the Config didn't come from Load).
+func (t TLS) ServerConfig() *tls.Config { return t.server }
+
+// Settings returns the file paths and version in the form tlsconf loads.
+func (t TLS) Settings() tlsconf.ServerSettings {
+	return tlsconf.ServerSettings{
+		CertFile:     t.CertFile,
+		KeyFile:      t.KeyFile,
+		ClientCAFile: t.ClientCAFile,
+		MinVersion:   t.MinVersion,
+	}
 }
 
 // Observability configures the metrics and profiling HTTP endpoint.
@@ -184,6 +239,22 @@ func (c *Config) applyDefaults() {
 	if c.Routing.Policy == "" {
 		c.Routing.Policy = router.PolicyLeastInFlight
 	}
+	if c.TLS.Mode == "" {
+		switch {
+		case c.TLS.ClientCAFile != "":
+			c.TLS.Mode = TLSRequire
+		case c.TLS.CertFile != "" || c.TLS.KeyFile != "" || c.TLS.MinVersion != "":
+			c.TLS.Mode = TLSAllow
+		default:
+			c.TLS.Mode = TLSDisable
+		}
+	}
+	if c.TLS.MinVersion == "" {
+		c.TLS.MinVersion = tlsconf.Version12
+	}
+	if c.AuthenticationTimeout == 0 {
+		c.AuthenticationTimeout = Duration(60 * time.Second)
+	}
 }
 
 func (c *Config) validate() error {
@@ -224,6 +295,37 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: routing.policy must be %q, %q, or %q, got %q",
 			router.PolicyRoundRobin, router.PolicyLeastInFlight, router.PolicyScored, c.Routing.Policy)
 	}
+	if c.AuthenticationTimeout < 0 {
+		return fmt.Errorf("config: authentication_timeout must be positive")
+	}
+	return c.TLS.validate()
+}
+
+// validate checks the mode and, when TLS is on, builds the server config from
+// the files, so a missing file or a key that doesn't match the cert fails at
+// startup (or fails a SIGHUP reload) instead of on the first client.
+func (t *TLS) validate() error {
+	if _, err := tlsconf.ParseVersion(t.MinVersion); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	switch t.Mode {
+	case TLSDisable:
+		return nil
+	case TLSAllow, TLSRequire:
+	default:
+		return fmt.Errorf("config: tls.mode must be %q, %q, or %q, got %q", TLSDisable, TLSAllow, TLSRequire, t.Mode)
+	}
+	if t.CertFile == "" || t.KeyFile == "" {
+		return fmt.Errorf("config: TLS is on (tls.mode %q), so tls.cert_file and tls.key_file are both required", t.Mode)
+	}
+	if t.ClientCAFile != "" && t.Mode != TLSRequire {
+		return fmt.Errorf("config: tls.client_ca_file needs tls.mode %q: with %q, cleartext clients would skip the client certificate check", TLSRequire, t.Mode)
+	}
+	server, err := tlsconf.BuildServerConfig(t.Settings())
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	t.server = server
 	return nil
 }
 

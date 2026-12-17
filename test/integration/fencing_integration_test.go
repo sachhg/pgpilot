@@ -55,7 +55,10 @@ func startRoutingProxy(t *testing.T, mode string, policy router.Policy, m *metri
 		{Name: "replica2", Addr: replicaHostPorts[1]},
 	})
 
-	srv := proxy.New(proxy.Config{ListenAddr: "0.0.0.0:0", Users: cfg, Manager: mgr, Registry: reg, Policy: policy, Metrics: m, Logger: log})
+	srv, err := proxy.New(proxy.Config{ListenAddr: "0.0.0.0:0", Users: cfg, Manager: mgr, Registry: reg, Policy: policy, Metrics: m, Logger: log})
+	if err != nil {
+		t.Fatalf("proxy: %v", err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatalf("proxy listen: %v", err)

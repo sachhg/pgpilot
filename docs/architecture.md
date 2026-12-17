@@ -13,13 +13,14 @@ decision has an [ADR](adr/), indexed in [`docs/adr/README.md`](adr/README.md).
 
 | Package | Responsibility |
 | --- | --- |
-| `cmd/pgpilot` | Entry point: load config, build the manager/registry/policy/metrics, serve the proxy and the metrics endpoint, reload on `SIGHUP`. |
-| `internal/proxy` | The client-facing server and per-session state machine: TLS refusal, SCRAM auth, per-query classification, routing, fencing, and failover. |
+| `cmd/pgpilot` | Entry point: load config, build the manager/registry/policy/metrics and client TLS, serve the proxy and the metrics endpoint, reload replicas and the TLS cert on `SIGHUP`. |
+| `internal/proxy` | The client-facing server and per-session state machine: TLS negotiation (SSLRequest, direct TLS, `allow`/`require`), SCRAM auth, per-query classification, routing, fencing, and failover. |
 | `internal/protocol` | Wire-message framing and the transaction-status tracker, over `pgproto3`. |
 | `internal/scram` | SCRAM-SHA-256, both the server side (verify clients) and the client side (authenticate to backends). |
 | `internal/backend` | `Manager` of per-`(user, database, address)` connection pools; a `Conn` is a SCRAM-authenticated backend connection. |
 | `internal/pool` | A bounded, health-checked connection pool with backpressure and idle reaping. |
-| `internal/config` | JSON configuration: listen/primary/replicas/users, pool, health, fencing, routing, observability. |
+| `internal/config` | JSON configuration: listen/primary/replicas/users, pool, health, fencing, routing, observability, TLS. |
+| `internal/tlsconf` | Loads the TLS cert, key and client CA, and hands the proxy a `tls.Config` that picks up `SIGHUP` reloads. |
 | `internal/classify` | Read-vs-write classification from the pg_query parse tree, plus query fingerprints. |
 | `internal/detect` | Detection of features that break transaction pooling (temp tables, `LISTEN`, session GUCs, prepared statements). |
 | `internal/registry` | Background health poller: per-backend role, replication lag, and a circuit breaker. |
@@ -37,8 +38,15 @@ sequenceDiagram
     participant B as Backend (primary/replica)
 
     C->>P: SSLRequest
-    P-->>C: 'N' (TLS refused)
+    alt tls.mode allow or require
+        P-->>C: 'S'
+        C->>P: TLS handshake
+        Note over C,P: everything below runs over TLS
+    else tls.mode disable
+        P-->>C: 'N' (stay in cleartext)
+    end
     C->>P: StartupMessage (user, database)
+    Note over P: require mode turns away a cleartext<br/>StartupMessage with 28000 here
     P->>C: SCRAM-SHA-256 challenge
     C->>P: SCRAM proof
     P-->>C: AuthenticationOk, ReadyForQuery
@@ -56,9 +64,11 @@ sequenceDiagram
 ```
 
 pgpilot authenticates the client itself and doesn't hold a backend connection
-until the first query, so an idle client doesn't tie up a backend. Rationale:
-[ADR 0002](adr/0002-transparent-proxy-ssl-refusal.md),
-[ADR 0004](adr/0004-auth-termination-and-pooling.md).
+until the first query, so an idle client doesn't tie up a backend. A
+PostgreSQL 17 client using `sslnegotiation=direct` skips the SSLRequest and
+opens with the TLS handshake. Rationale:
+[ADR 0004](adr/0004-auth-termination-and-pooling.md),
+[ADR 0015](adr/0015-client-tls.md).
 
 ## Per-query routing
 

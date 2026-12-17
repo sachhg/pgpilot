@@ -26,6 +26,7 @@ import (
 	"github.com/sachhg/pgpilot/internal/proxy"
 	"github.com/sachhg/pgpilot/internal/registry"
 	"github.com/sachhg/pgpilot/internal/router"
+	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
 // Build metadata, set at link time with
@@ -69,6 +70,10 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	var clientTLS *tlsconf.Server
+	if sc := cfg.TLS.ServerConfig(); sc != nil {
+		clientTLS = tlsconf.NewServerFromConfig(sc)
+	}
 	users := make(map[string]string, len(cfg.Users))
 	for _, u := range cfg.Users {
 		users[u.Name] = u.Password
@@ -101,7 +106,12 @@ func run(args []string) error {
 		},
 	})
 	reg.Start(ctx, backendsFrom(cfg))
-	go reloadOnHUP(ctx, logger, *configPath, reg)
+
+	// Catch SIGHUP from here on so an early one doesn't kill the process. The
+	// buffered channel holds it until the reloader starts below.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 
 	policy, err := router.New(cfg.Routing.Policy)
 	if err != nil {
@@ -112,7 +122,7 @@ func run(args []string) error {
 	m.EnableStateCollector(stateSource{reg: reg, mgr: mgr})
 	serveObservability(ctx, cfg.Observability, m, logger)
 
-	srv := proxy.New(proxy.Config{
+	pcfg := proxy.Config{
 		ListenAddr: cfg.Listen,
 		Users:      cfg,
 		Manager:    mgr,
@@ -120,13 +130,23 @@ func run(args []string) error {
 		Policy:     policy,
 		Metrics:    m,
 		Logger:     logger,
-	})
+	}
+	if clientTLS != nil {
+		pcfg.TLS = clientTLS.Config()
+	}
+	srv, err := proxy.New(pcfg)
+	if err != nil {
+		return err
+	}
+	rl := &reloader{path: *configPath, log: logger, backends: reg, tls: clientTLS, tlsMode: cfg.TLS.Mode, proxy: srv}
+	go rl.run(ctx, hup)
 	addr, err := srv.Listen()
 	if err != nil {
 		return err
 	}
 	logger.Info("pgpilot listening",
-		"addr", addr.String(), "primary", cfg.Primary, "replicas", len(cfg.Replicas), "version", version)
+		"addr", addr.String(), "primary", cfg.Primary, "replicas", len(cfg.Replicas),
+		"tls", cfg.TLS.Mode, "version", version)
 
 	if err := srv.Serve(ctx); err != nil {
 		return err
@@ -240,24 +260,59 @@ func backendsFrom(cfg *config.Config) []registry.Backend {
 	return backends
 }
 
-// reloadOnHUP reloads the config on SIGHUP and reconfigures the registry's
-// backend set, so replicas can be added or removed without a restart.
-func reloadOnHUP(ctx context.Context, logger *slog.Logger, path string, reg *registry.Registry) {
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
-	defer signal.Stop(hup)
+// reloader re-reads the config on SIGHUP. It swaps in the new replica set
+// and reloads the client TLS certificate, key and client CA, so replicas can
+// come and go and certificates can rotate without a restart. Changing
+// tls.mode still needs one.
+type reloader struct {
+	path     string
+	log      *slog.Logger
+	backends interface{ Reconfigure([]registry.Backend) }
+	// tls is nil when pgpilot started with TLS off.
+	tls     *tlsconf.Server
+	tlsMode string
+	// proxy takes the new authentication_timeout. Nil skips it.
+	proxy interface{ SetAuthTimeout(time.Duration) }
+}
+
+// run reloads on every signal from hup until ctx is done.
+func (r *reloader) run(ctx context.Context, hup <-chan os.Signal) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-hup:
-			cfg, err := config.Load(path)
-			if err != nil {
-				logger.Warn("config reload failed", "error", err)
-				continue
-			}
-			reg.Reconfigure(backendsFrom(cfg))
-			logger.Info("config reloaded", "replicas", len(cfg.Replicas))
+			r.reload()
 		}
 	}
+}
+
+// reload loads the config once. Load reads and checks everything, the TLS
+// files included, before anything changes, and nothing after it can fail, so
+// a reload is all or nothing. A config whose TLS mode differs from the one
+// running is turned down whole: the mode can't change without a restart, and
+// applying the rest would pair new TLS settings with the old mode (a client
+// CA put in service while the proxy still lets cleartext clients in under
+// allow, say). TLS goes first so the new cert is in service by the time the
+// replica set moves.
+func (r *reloader) reload() {
+	cfg, err := config.Load(r.path)
+	if err != nil {
+		r.log.Warn("config reload failed", "error", err)
+		return
+	}
+	if cfg.TLS.Mode != r.tlsMode {
+		r.log.Error("config reload rejected: the TLS mode changed, so restart pgpilot to apply it; nothing was reloaded",
+			"running", r.tlsMode, "config", cfg.TLS.Mode)
+		return
+	}
+	if sc := cfg.TLS.ServerConfig(); r.tls != nil && sc != nil {
+		r.tls.Swap(sc)
+		r.log.Info("tls certificate reloaded", "cert_file", cfg.TLS.CertFile)
+	}
+	if r.proxy != nil {
+		r.proxy.SetAuthTimeout(cfg.AuthenticationTimeout.Std())
+	}
+	r.backends.Reconfigure(backendsFrom(cfg))
+	r.log.Info("config reloaded", "replicas", len(cfg.Replicas), "authentication_timeout", cfg.AuthenticationTimeout.Std())
 }

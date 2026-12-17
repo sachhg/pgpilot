@@ -1,11 +1,13 @@
 // Package proxy is pgpilot's client-facing server. It accepts client
-// connections, refuses TLS, authenticates each client with SCRAM-SHA-256,
-// acquires a pooled backend connection for the client's (user, database), and
-// relays protocol messages between them for the life of the session.
+// connections, runs TLS with them when configured, authenticates each client
+// with SCRAM-SHA-256, acquires a pooled backend connection for the client's
+// (user, database), and relays protocol messages between them for the life of
+// the session.
 package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,6 +44,12 @@ type Config struct {
 	Metrics *metrics.Metrics
 	// Logger receives structured logs. Nil selects slog.Default.
 	Logger *slog.Logger
+	// TLS is the server config for client TLS, typically from
+	// tlsconf.Server.Config so it picks up reloads. Users.TLS.Mode picks the
+	// mode: "allow" or "require" need TLS set (New fails without it, rather
+	// than quietly letting cleartext clients in), "disable" ignores it, and
+	// an empty mode means "allow" when TLS is set and "disable" when it isn't.
+	TLS *tls.Config
 }
 
 // Server is pgpilot's client-facing proxy. Construct it with New, then call
@@ -51,6 +59,10 @@ type Server struct {
 	log     *slog.Logger
 	policy  router.Policy
 	metrics *metrics.Metrics
+	tlsMode string
+	// authTimeout bounds startup, the TLS handshake and authentication, in
+	// nanoseconds. Each new connection reads it, so a reload can change it.
+	authTimeout atomic.Int64
 
 	sessions atomic.Uint64
 	wg       sync.WaitGroup
@@ -59,8 +71,13 @@ type Server struct {
 	listener net.Listener
 }
 
-// New builds a Server from cfg.
-func New(cfg Config) *Server {
+// defaultAuthTimeout matches Postgres's authentication_timeout default. It
+// applies when the config doesn't set one.
+const defaultAuthTimeout = 60 * time.Second
+
+// New builds a Server from cfg. It fails if the config asks for TLS but no TLS
+// config was supplied.
+func New(cfg Config) (*Server, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -69,7 +86,51 @@ func New(cfg Config) *Server {
 	if m == nil {
 		m = metrics.New()
 	}
-	return &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m}
+	mode, err := resolveTLSMode(cfg)
+	if err != nil {
+		return nil, err
+	}
+	authTimeout := defaultAuthTimeout
+	if cfg.Users != nil && cfg.Users.AuthenticationTimeout > 0 {
+		authTimeout = cfg.Users.AuthenticationTimeout.Std()
+	}
+	s := &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m, tlsMode: mode}
+	s.SetAuthTimeout(authTimeout)
+	return s, nil
+}
+
+// SetAuthTimeout changes authentication_timeout for connections accepted from
+// now on. Zero or less restores the 60s default.
+func (s *Server) SetAuthTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultAuthTimeout
+	}
+	s.authTimeout.Store(int64(d))
+}
+
+// resolveTLSMode works out the TLS mode from the injected TLS config and the
+// mode in the config file.
+func resolveTLSMode(cfg Config) (string, error) {
+	mode := ""
+	if cfg.Users != nil {
+		mode = cfg.Users.TLS.Mode
+	}
+	switch mode {
+	case "":
+		if cfg.TLS == nil {
+			return config.TLSDisable, nil
+		}
+		return config.TLSAllow, nil
+	case config.TLSDisable:
+		return config.TLSDisable, nil
+	case config.TLSAllow, config.TLSRequire:
+		if cfg.TLS == nil {
+			return "", fmt.Errorf("proxy: tls.mode is %q but no TLS config was given", mode)
+		}
+		return mode, nil
+	default:
+		return "", fmt.Errorf("proxy: unknown tls.mode %q", mode)
+	}
 }
 
 // resolvePolicy returns cfg.Policy, or constructs the policy named in the config
@@ -159,14 +220,19 @@ func (s *Server) handle(ctx context.Context, client net.Conn) {
 	defer s.metrics.SessionClosed()
 
 	sess := &session{
-		client:   client,
-		cfg:      s.cfg.Users,
-		manager:  s.cfg.Manager,
-		registry: s.cfg.Registry,
-		policy:   s.policy,
-		metrics:  s.metrics,
-		log:      log,
-		tracker:  &protocol.TxTracker{},
+		client:      client,
+		cfg:         s.cfg.Users,
+		manager:     s.cfg.Manager,
+		registry:    s.cfg.Registry,
+		policy:      s.policy,
+		metrics:     s.metrics,
+		log:         log,
+		tracker:     &protocol.TxTracker{},
+		tlsMode:     s.tlsMode,
+		authTimeout: time.Duration(s.authTimeout.Load()),
+	}
+	if s.tlsMode != config.TLSDisable {
+		sess.tlsConfig = s.cfg.TLS
 	}
 	if err := sess.serve(ctx); err != nil {
 		log.Warn("session closed", "error", err)

@@ -142,7 +142,7 @@ func (f *fakePG) startup(be *pgproto3.Backend) error {
 	if _, err := be.ReceiveStartupMessage(); err != nil {
 		return err
 	}
-	srv, err := scram.NewServer(fakePassword)
+	srv, err := scram.NewServer(fakePassword, false)
 	if err != nil {
 		return err
 	}
@@ -373,8 +373,9 @@ type fakeCluster struct {
 
 // startFakeCluster runs a routing proxy over fake backends. The registry polls
 // every pollEvery; a long interval freezes what it saw first, so a test can
-// break a backend without the registry noticing.
-func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration) *fakeCluster {
+// break a backend without the registry noticing. opts adjust the proxy config
+// before the proxy starts.
+func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration, opts ...func(*Config)) *fakeCluster {
 	t.Helper()
 	fc := &fakeCluster{
 		primary: startFakePG(t, "primary", false),
@@ -407,10 +408,17 @@ func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration) *fakeC
 		{Name: "replica2", Addr: fc.r2.addr()},
 	})
 
-	srv := New(Config{
+	pcfg := Config{
 		ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Registry: fc.registry,
 		Policy: router.NewRoundRobin(), Metrics: fc.metrics, Logger: discardLogger(),
-	})
+	}
+	for _, opt := range opts {
+		opt(&pcfg)
+	}
+	srv, err := New(pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -608,7 +616,10 @@ func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
 	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword},
 		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
-	srv := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)

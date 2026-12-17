@@ -37,6 +37,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batches too. Rationale in `docs/adr/0013-extended-protocol-routing.md`.
 - A `flush` routing reason for extended-protocol batches that send Flush before
   Sync. They go to the primary.
+- TLS between clients and pgpilot (Phase 17). A new `tls` config section takes
+  `cert_file`, `key_file`, an optional `client_ca_file` for mutual TLS,
+  `min_version` (`1.2` or `1.3`) and `mode`: `disable` (the old behavior),
+  `allow` (TLS for clients that ask, cleartext for the rest) or `require`
+  (cleartext clients get `FATAL 28000` before auth). Left out, the mode is
+  `require` with a client CA, `allow` with any other TLS setting and
+  `disable` with none; `allow` with a client CA is an error. SSLRequest gets
+  `S` and a TLS handshake, and PostgreSQL 17's `sslnegotiation=direct` works
+  too, with ALPN `postgresql`. GSSENCRequest still gets `N`. Bad cert files
+  fail at startup, and `SIGHUP` reloads the cert, key and client CA without a
+  restart. A reload that would change the TLS mode is turned down whole and
+  asks for a restart. New metrics `pgpilot_client_tls_sessions_total{version}`
+  and `pgpilot_client_tls_handshake_failures_total`. The SCRAM server now
+  also accepts the gs2 header `y,,`, which libpq sends over TLS when the
+  server only offers SCRAM-SHA-256, and still refuses an authzid. Rationale
+  in `docs/adr/0015-client-tls.md`.
+- `authentication_timeout` (default 60s, like Postgres) bounds the TLS
+  handshake, the StartupMessage and SCRAM. A client that stalls is dropped.
+  `SIGHUP` applies a new value to the next connection.
 
 ### Changed
 
@@ -45,9 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the repo.
 - `k8s/deployment.yaml` pulls `ghcr.io/sachhg/pgpilot:0.2.0` instead of a
   locally built `pgpilot:0.1.0`.
+- `k8s/deployment.yaml` mounts an optional `pgpilot-tls` Secret at
+  `/etc/pgpilot-tls` for the client TLS cert.
 
 ### Fixed
 
+- A client that connected and then went quiet before authenticating no longer
+  holds up shutdown.
+- A second SSLRequest or GSSENCRequest on one connection now gets the
+  `0A000` error Postgres sends, instead of another `N`.
 - COPY FROM STDIN no longer hangs a session in routing or transaction pooling
   mode. The session pins to its backend once the backend asks for COPY data.
 - Session-state detection runs on reads as well as writes, and now also

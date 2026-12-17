@@ -51,6 +51,8 @@ type Metrics struct {
 	sessionsOpened prometheus.Counter
 	sessionsClosed prometheus.Counter
 	sessionsActive prometheus.Gauge
+	tlsSessions    *prometheus.CounterVec
+	tlsFailures    prometheus.Counter
 	routing        *prometheus.CounterVec
 	fenceFallbacks prometheus.Counter
 	readFailovers  prometheus.Counter
@@ -74,6 +76,14 @@ func New() *Metrics {
 			Namespace: namespace, Name: "sessions_active",
 			Help: "Client sessions currently open.",
 		}),
+		tlsSessions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "client_tls_sessions_total",
+			Help: "Client sessions that negotiated TLS, by TLS version. Sessions that stayed in cleartext are the rest of sessions_opened_total.",
+		}, []string{"version"}),
+		tlsFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Name: "client_tls_handshake_failures_total",
+			Help: "Client TLS handshakes that failed (bad or missing client certificate, version too old, not TLS at all).",
+		}),
 		routing: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "routing_decisions_total",
 			Help: "Routing decisions by target backend and reason.",
@@ -95,7 +105,7 @@ func New() *Metrics {
 	}
 	m.reg.MustRegister(
 		m.sessionsOpened, m.sessionsClosed, m.sessionsActive,
-		m.routing, m.fenceFallbacks, m.readFailovers, m.queryLatency,
+		m.tlsSessions, m.tlsFailures, m.routing, m.fenceFallbacks, m.readFailovers, m.queryLatency,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -121,6 +131,17 @@ func (m *Metrics) SessionOpened() {
 func (m *Metrics) SessionClosed() {
 	m.sessionsClosed.Inc()
 	m.sessionsActive.Dec()
+}
+
+// TLSSession records a client session that negotiated TLS at the given
+// version (e.g. "TLS 1.3").
+func (m *Metrics) TLSSession(version string) {
+	m.tlsSessions.WithLabelValues(version).Inc()
+}
+
+// TLSHandshakeFailed records a client TLS handshake that didn't complete.
+func (m *Metrics) TLSHandshakeFailed() {
+	m.tlsFailures.Inc()
 }
 
 // RoutingDecision records that a statement went to target for the given reason.
