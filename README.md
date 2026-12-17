@@ -178,16 +178,22 @@ section:
 
 - `mode` is `disable` (every SSLRequest gets `N`, like before), `allow` (TLS
   for clients that ask, cleartext for the rest) or `require` (a cleartext
-  client gets `FATAL 28000` before auth). It defaults to `allow` when
-  `cert_file` is set and `disable` otherwise.
-- `client_ca_file` is optional. When set, a client that negotiates TLS has to
-  present a cert signed by one of those CAs (mutual TLS). SCRAM still runs on
-  top. With `allow`, cleartext clients skip this, so pair it with `require`.
+  client gets `FATAL 28000` before auth). Left out, it's `require` with a
+  `client_ca_file`, `allow` with any other TLS setting, and `disable` with
+  none. A TLS setting without `cert_file` is an error, not a quiet `disable`.
+- `client_ca_file` is optional. When set, every client has to present a cert
+  signed by one of those CAs (mutual TLS), and session resumption is off so
+  each connection's cert gets checked. SCRAM still runs on top. It needs
+  `require`, since `allow` would let cleartext clients skip it, so `allow`
+  with a client CA is a config error.
 - `min_version` is `1.2` (default) or `1.3`.
 - The cert, key and CA are loaded at startup, so a missing file or a key that
   doesn't match the cert stops pgpilot from starting. `SIGHUP` reloads them,
   so a rotated cert applies to the next connection without a restart. Changing
   `mode` needs a restart.
+- `authentication_timeout` (top level, default `"60s"` like Postgres) is how
+  long a client gets for the TLS handshake, the StartupMessage and SCRAM. A
+  client that stalls past it is dropped.
 
 On the client side, the usual libpq `sslmode` values work:
 

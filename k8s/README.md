@@ -57,7 +57,8 @@ add a `tls` section to the config in [`secret.yaml`](secret.yaml):
 `sslmode=verify-full`, the cert has to name the host clients connect to, for
 example `pgpilot.pgpilot.svc.cluster.local`. For mutual TLS, add the client CA
 to the Secret (as `ca.crt`) and set `"client_ca_file":
-"/etc/pgpilot-tls/ca.crt"`.
+"/etc/pgpilot-tls/ca.crt"`. That needs `"mode": "require"`; pgpilot won't
+start with a client CA in `allow` mode.
 
 To rotate the cert, update the Secret, wait for the kubelet to refresh the
 mounted files (up to a minute or so), and send pgpilot `SIGHUP`. It picks up
