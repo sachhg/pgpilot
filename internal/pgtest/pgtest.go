@@ -239,12 +239,9 @@ func (s *Server) session(conn net.Conn, info *Conn, params []byte) error {
 		be.Send(&pgproto3.ErrorResponse{Severity: "FATAL", Code: "28000", Message: "pgtest: TLS required"})
 		return be.Flush()
 	}
-	if err := s.scram(be); err != nil {
+	if err := s.scram(be, info); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	info.Authenticated = true
-	s.mu.Unlock()
 	for {
 		msg, err := be.Receive()
 		if err != nil {
@@ -283,7 +280,10 @@ func (s *Server) session(conn net.Conn, info *Conn, params []byte) error {
 	}
 }
 
-func (s *Server) scram(be *pgproto3.Backend) error {
+// scram runs the exchange and, once the client is in, marks info
+// authenticated before sending the startup's end, so a test that reads
+// Conns as soon as its dial returns sees it.
+func (s *Server) scram(be *pgproto3.Backend, info *Conn) error {
 	srv, err := scram.NewServer(s.opts.Password, false)
 	if err != nil {
 		return err
@@ -325,6 +325,9 @@ func (s *Server) scram(be *pgproto3.Backend) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	info.Authenticated = true
+	s.mu.Unlock()
 	be.Send(&pgproto3.AuthenticationSASLFinal{Data: []byte(serverFinal)})
 	be.Send(&pgproto3.AuthenticationOk{})
 	be.Send(&pgproto3.ParameterStatus{Name: "server_version", Value: "16.0"})
