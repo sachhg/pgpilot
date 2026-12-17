@@ -96,3 +96,25 @@ func TestLoad_BackendTLSErrors(t *testing.T) {
 		t.Errorf("verify-full with server_name: %v", err)
 	}
 }
+
+func TestLoad_BackendAuth(t *testing.T) {
+	c, err := config.Load(writeConfig(t, backendTLSConfig("db:5432", `{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.BackendAuth.AllowTrust {
+		t.Error("allow_trust is on by default")
+	}
+	c, err = config.Load(writeConfig(t, `{
+		"listen": "127.0.0.1:6432",
+		"primary": "db:5432",
+		"users": [{"name": "u", "password": "p"}],
+		"backend_auth": {"allow_trust": true}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.BackendAuth.AllowTrust {
+		t.Error("backend_auth.allow_trust didn't load")
+	}
+}

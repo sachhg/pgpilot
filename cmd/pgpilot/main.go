@@ -116,7 +116,7 @@ func run(args []string) error {
 	}
 	rl := &reloader{
 		path: *configPath, log: logger, backends: reg, tls: clientTLS, tlsMode: cfg.TLS.Mode,
-		backendTLS: bs.tls, proxy: srv,
+		backendTLS: bs.tls, backendAuth: bs.dialer, proxy: srv,
 	}
 	go rl.run(ctx, hup)
 	addr, err := srv.Listen()
@@ -140,9 +140,10 @@ func run(args []string) error {
 // covers pooled connections, fence queries (which run on them) and health and
 // lag polls alike, and a reload that swaps tls reaches all of them.
 type backendSet struct {
-	tls *tlsconf.Client
-	mgr *backend.Manager
-	reg *registry.Registry
+	tls    *tlsconf.Client
+	dialer *backend.Dialer
+	mgr    *backend.Manager
+	reg    *registry.Registry
 }
 
 // newBackends builds the backend dialer, pool manager and health registry
@@ -150,6 +151,7 @@ type backendSet struct {
 func newBackends(cfg *config.Config, obs backend.Observer, logger *slog.Logger) *backendSet {
 	tlsClient := tlsconf.NewClient(cfg.BackendTLS.ClientConfig())
 	dialer := backend.NewDialer(backend.DialerConfig{TLS: tlsClient, Observer: obs, Logger: logger})
+	dialer.SetAllowTrust(cfg.BackendAuth.AllowTrust)
 	users := make(map[string]string, len(cfg.Users))
 	for _, u := range cfg.Users {
 		users[u.Name] = u.Password
@@ -176,7 +178,7 @@ func newBackends(cfg *config.Config, obs backend.Observer, logger *slog.Logger) 
 			return conn, nil
 		},
 	})
-	return &backendSet{tls: tlsClient, mgr: mgr, reg: reg}
+	return &backendSet{tls: tlsClient, dialer: dialer, mgr: mgr, reg: reg}
 }
 
 // versionString reports the version, commit, and Go toolchain the binary was
@@ -298,6 +300,8 @@ type reloader struct {
 	// backendTLS is what every backend dial reads its TLS settings from.
 	// Nil skips it.
 	backendTLS *tlsconf.Client
+	// backendAuth takes the new backend_auth.allow_trust. Nil skips it.
+	backendAuth interface{ SetAllowTrust(bool) }
 	// proxy takes the new authentication_timeout. Nil skips it.
 	proxy interface{ SetAuthTimeout(time.Duration) }
 }
@@ -349,6 +353,9 @@ func (r *reloader) reload() {
 				"from", old.Mode(), "to", cc.Mode())
 		}
 		r.backendTLS.Swap(cc)
+	}
+	if r.backendAuth != nil {
+		r.backendAuth.SetAllowTrust(cfg.BackendAuth.AllowTrust)
 	}
 	if r.proxy != nil {
 		r.proxy.SetAuthTimeout(cfg.AuthenticationTimeout.Std())

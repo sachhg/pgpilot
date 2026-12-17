@@ -32,6 +32,8 @@ type Config struct {
 	// BackendTLS configures TLS from pgpilot to the primary and every
 	// replica.
 	BackendTLS BackendTLS `json:"backend_tls"`
+	// BackendAuth configures how pgpilot authenticates to its backends.
+	BackendAuth BackendAuth `json:"backend_auth"`
 	// AuthenticationTimeout bounds how long a client has to get through
 	// startup: the TLS handshake, the StartupMessage and SCRAM. Like
 	// Postgres's authentication_timeout it defaults to 60s.
@@ -84,6 +86,15 @@ func (t TLS) Settings() tlsconf.ServerSettings {
 		ClientCAFile: t.ClientCAFile,
 		MinVersion:   t.MinVersion,
 	}
+}
+
+// BackendAuth configures how pgpilot authenticates to its backends.
+type BackendAuth struct {
+	// AllowTrust lets a backend accept pgpilot without asking for a password
+	// (trust in pg_hba.conf). Off by default: a backend has to prove it knows
+	// the password with SCRAM, because otherwise anything in the path could
+	// answer AuthenticationOk and pose as the database.
+	AllowTrust bool `json:"allow_trust"`
 }
 
 // BackendTLS configures TLS from pgpilot to its backends. One section covers

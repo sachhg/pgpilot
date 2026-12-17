@@ -45,7 +45,15 @@ func (c *Conn) NetConn() net.Conn { return c.raw }
 // Params returns the ParameterStatus values the backend reported during startup.
 func (c *Conn) Params() map[string]string { return c.params }
 
-func (c *Conn) authenticate(user, password, database string) error {
+// authenticate sends the startup packet and runs authentication through to
+// ReadyForQuery. It only accepts AuthenticationOk once the server has proved
+// it knows the password: when SCRAM started, the server signature in
+// SASLFinal has to check out first. Without that, under backend_tls prefer or
+// require, anything in the path could answer AuthenticationOk and stand in
+// for the database. A server that skips authentication altogether (trust in
+// pg_hba.conf) is refused too, when there's a password to check it with,
+// unless allowTrust is set.
+func (c *Conn) authenticate(user, password, database string, allowTrust bool) error {
 	fe := pgproto3.NewFrontend(c.raw, c.raw)
 	fe.Send(&pgproto3.StartupMessage{
 		ProtocolVersion: protocolVersion3,
@@ -55,6 +63,14 @@ func (c *Conn) authenticate(user, password, database string) error {
 		return fmt.Errorf("backend: send startup: %w", err)
 	}
 
+	const (
+		authNone      = iota // no authentication request yet
+		authSent             // SASLInitialResponse sent
+		authContinued        // SASLResponse sent
+		authVerified         // server signature checked
+		authOk               // AuthenticationOk accepted
+	)
+	state := authNone
 	var sc *scram.Client
 	for {
 		msg, err := fe.Receive()
@@ -63,6 +79,9 @@ func (c *Conn) authenticate(user, password, database string) error {
 		}
 		switch m := msg.(type) {
 		case *pgproto3.AuthenticationSASL:
+			if state != authNone {
+				return fmt.Errorf("backend: unexpected second SASL request")
+			}
 			if !slices.Contains(m.AuthMechanisms, scramMechanism) {
 				if slices.Contains(m.AuthMechanisms, scramPlusMechanism) {
 					return fmt.Errorf("backend: server only offers %s, which needs channel binding, and pgpilot doesn't do channel binding to backends yet; allow %s for this role", scramPlusMechanism, scramMechanism)
@@ -77,8 +96,9 @@ func (c *Conn) authenticate(user, password, database string) error {
 			if err := fe.Flush(); err != nil {
 				return err
 			}
+			state = authSent
 		case *pgproto3.AuthenticationSASLContinue:
-			if sc == nil {
+			if state != authSent {
 				return fmt.Errorf("backend: unexpected SASL continue")
 			}
 			final, err := sc.HandleServerFirst(string(m.Data))
@@ -89,20 +109,34 @@ func (c *Conn) authenticate(user, password, database string) error {
 			if err := fe.Flush(); err != nil {
 				return err
 			}
+			state = authContinued
 		case *pgproto3.AuthenticationSASLFinal:
-			if sc == nil {
+			if state != authContinued {
 				return fmt.Errorf("backend: unexpected SASL final")
 			}
 			if err := sc.HandleServerFinal(string(m.Data)); err != nil {
 				return err
 			}
+			state = authVerified
 		case *pgproto3.AuthenticationOk:
-			// Authentication done; keep reading to ReadyForQuery.
+			switch {
+			case state == authVerified:
+			case state == authNone && (password == "" || allowTrust):
+				// trust auth, allowed
+			case state == authNone:
+				return fmt.Errorf("backend: server let %q in without asking for a password (trust auth?); refusing, since anything in the path could do the same. Set backend_auth.allow_trust if the server really uses trust", user)
+			default:
+				return fmt.Errorf("backend: server sent AuthenticationOk before finishing SCRAM, so it never proved it knows the password; refusing the connection")
+			}
+			state = authOk
 		case *pgproto3.ParameterStatus:
 			c.params[m.Name] = m.Value
 		case *pgproto3.BackendKeyData:
 			c.pid, c.key = m.ProcessID, m.SecretKey
 		case *pgproto3.ReadyForQuery:
+			if state != authOk {
+				return fmt.Errorf("backend: ReadyForQuery before AuthenticationOk")
+			}
 			return nil
 		case *pgproto3.ErrorResponse:
 			return fmt.Errorf("backend: server rejected connection: %s %s", m.Code, m.Message)

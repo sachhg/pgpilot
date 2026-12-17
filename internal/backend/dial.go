@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/tlsconf"
@@ -57,9 +58,10 @@ type DialerConfig struct {
 // everywhere, and a test in this package fails the build's tests if some
 // other code dials a backend on its own.
 type Dialer struct {
-	tls *tlsconf.Client
-	obs Observer
-	log *slog.Logger
+	tls        *tlsconf.Client
+	obs        Observer
+	log        *slog.Logger
+	allowTrust atomic.Bool
 }
 
 // NewDialer returns a Dialer.
@@ -80,7 +82,7 @@ func (d *Dialer) Dial(ctx context.Context, addr, user, password, database string
 		return nil, err
 	}
 	c := &Conn{raw: raw, params: make(map[string]string)}
-	if err := c.authenticate(user, password, database); err != nil {
+	if err := c.authenticate(user, password, database, d.allowTrust.Load()); err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
@@ -126,6 +128,12 @@ func (d *Dialer) settings() *tlsconf.ClientConfig {
 	}
 	return d.tls.Current()
 }
+
+// SetAllowTrust says whether a backend may let pgpilot in without any
+// password exchange (trust auth in pg_hba.conf). It's off by default: under
+// prefer or require, anyone in the path can answer with AuthenticationOk and
+// stand in for the database. It applies to the next dial.
+func (d *Dialer) SetAllowTrust(allow bool) { d.allowTrust.Store(allow) }
 
 // negotiate sends SSLRequest on raw and, if the server agrees, runs the TLS
 // handshake. In prefer mode a server that says N gets the startup packet in
