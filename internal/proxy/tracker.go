@@ -25,10 +25,6 @@ type sent struct {
 	// reaches the client. An error from it still does, unless quiet is set.
 	injected bool
 	quiet    bool
-	// standIn marks a Close pgpilot sent in place of a client's Parse of a
-	// statement the backend already has: its CloseComplete goes to the client
-	// as ParseComplete.
-	standIn bool
 
 	// done runs when the message completes. failed runs when it doesn't:
 	// skipped is true when the server skipped it after an earlier error, false
@@ -64,7 +60,6 @@ type verdict int
 const (
 	forward   verdict = iota
 	drop              // answers an injected message
-	parseDone         // a stand-in's CloseComplete, sent as ParseComplete
 	errorBody         // an ErrorResponse: the relay reads it and calls failure
 	rowDesc           // a RowDescription someone wants: the relay reads it and calls described
 )
@@ -206,11 +201,8 @@ func (t *tracker) replyLocked(msgType byte, calls *[]func()) (verdict, error) {
 			return forward, err
 		}
 		t.complete(calls)
-		switch {
-		case front.injected:
+		if front.injected {
 			return drop, nil
-		case front.standIn:
-			return parseDone, nil
 		}
 	case msgParameterDescription:
 		if err := expect(protocol.MsgDescribe); err != nil {
@@ -546,8 +538,6 @@ func relayResponses(dst io.Writer, src io.Reader, tr *tracker, continuous bool) 
 				return info, nil
 			}
 			continue
-		case parseDone:
-			header[0] = protocol.MsgParseComplete
 		case errorBody:
 			if bodyLen > maxErrorBody {
 				if _, dropIt := tr.failure(nil); dropIt {

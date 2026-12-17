@@ -60,14 +60,6 @@ func (g *gate) expect() {
 	g.mu.Unlock()
 }
 
-// refuse makes the gate refuse whatever its checks say: something known
-// before it was sent doesn't match.
-func (g *gate) refuse() {
-	g.mu.Lock()
-	g.stale = true
-	g.mu.Unlock()
-}
-
 // report answers one check.
 func (g *gate) report(r gateResult) {
 	g.mu.Lock()

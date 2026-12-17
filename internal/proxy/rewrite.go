@@ -29,10 +29,6 @@ type namedStmt struct {
 	key  backend.StatementKey
 	info sqlInfo
 	fx   *effects // what running it does to prepared statements, if anything
-	// standIn is set when the client's Parse was answered by a stand-in,
-	// with a statement already on the connection. If that turns out stale,
-	// the client's name is forgotten, so its next Parse is a real one.
-	standIn bool
 	// shape is what the client last saw described for it.
 	shape shapeOf
 }
@@ -280,11 +276,8 @@ type rewriter struct {
 	// A later Bind of one counts on it whatever unit it's in: if the Parse
 	// failed, the client's statement doesn't exist and the server says so.
 	parsedBy map[*namedStmt]string
-	// closedKeys are statements the client closed here. Parsing one again
-	// gets a real Parse: a client that closes and re-prepares wants it fresh.
-	closedKeys map[backend.StatementKey]bool
-	used       map[backend.StatementKey]bool // statements this request relies on
-	fresh      int                           // new shared statements this request adds
+	used     map[backend.StatementKey]bool // statements this request relies on
+	fresh    int                           // new shared statements this request adds
 
 	// unnamedSet is set once the unnamed statement is accounted for here:
 	// parsed, replayed, closed or dropped by a simple query. curUnnamed is
@@ -352,7 +345,7 @@ func (rw *rewriter) commit() {
 	rw.overlay = nil
 }
 
-// send adds a client message (or a stand-in for one) in its place in the
+// send adds a client message (or what pgpilot sends for it) in its place in the
 // request.
 func (rw *rewriter) send(b []byte, m *sent) {
 	if rw.hoist {
@@ -433,14 +426,6 @@ func (rw *rewriter) checkShape(server string, want []uint32, record func([]uint3
 	rw.closeGate(g)
 }
 
-// refuseShape refuses what follows with 0A000 straight away: the statement
-// it would use is known not to return what the client saw.
-func (rw *rewriter) refuseShape() {
-	g := rw.openGate()
-	g.refuse()
-	rw.closeGate(g)
-}
-
 func (rw *rewriter) openGate() *gate {
 	if rw.hoist {
 		if rw.preGate == nil {
@@ -462,24 +447,21 @@ func (rw *rewriter) closeGate(g *gate) {
 	rw.tr.push(gateSent())
 }
 
-// verifyShape makes sure server, the statement a client name resolved to,
-// returns what the client last saw described for it, if it saw anything.
-func (rw *rewriter) verifyShape(st *namedStmt, server string, base *sent) {
+// shapeKnown reports whether server, conn's copy of the client's statement
+// st, is known to return what the client last saw described for it: the
+// client saw nothing, or the copy was described with the same columns, here
+// or by a check already in this unit. Otherwise it gets replayed, and the
+// replay checked.
+func (rw *rewriter) shapeKnown(st *namedStmt, server string) bool {
 	want := st.shape.get()
 	if want == nil {
-		return
+		return true
 	}
 	if got, ok := rw.cache.Shape(st.key, server); ok {
-		if !sameShape(want, got) {
-			rw.refuseShape()
-		}
-		return
+		return sameShape(want, got)
 	}
-	if got, ok := rw.checked[server]; ok && sameShape(want, got) {
-		return
-	}
-	cache, k := rw.cache, st.key
-	rw.checkShape(server, want, func(got []uint32) { cache.SetShape(k, server, got) }, base)
+	got, ok := rw.checked[server]
+	return ok && sameShape(want, got)
 }
 
 // finish returns the bytes built so far, ready to send. On a connection that
@@ -617,15 +599,6 @@ func (rw *rewriter) parse(full []byte) {
 			done:   func() { ss.setPrivate(st, conn, server) },
 			failed: undo,
 		})
-		return
-	}
-	if server, ok := rw.present(st.key); ok && !rw.closedKeys[st.key] {
-		// Already there: answer the client without parsing it again. A Close
-		// of a name that doesn't exist completes without doing anything, at
-		// exactly this point in the reply stream.
-		rw.parsedBy[st] = server
-		st.standIn = true
-		rw.send(encode(nil, &pgproto3.Close{ObjectType: 'S', Name: noneName}), &sent{typ: protocol.MsgClose, standIn: true, failed: undo})
 		return
 	}
 	server := rw.newName()
@@ -844,10 +817,6 @@ func (rw *rewriter) close(full []byte) {
 		// The client is done with it, but the connection keeps it for the
 		// next session that wants the same statement.
 		rw.set(name, nil)
-		if rw.closedKeys == nil {
-			rw.closedKeys = make(map[backend.StatementKey]bool)
-		}
-		rw.closedKeys[st.key] = true
 		ss := rw.ss
 		rw.send(encode(nil, &pgproto3.Close{ObjectType: 'S', Name: noneName}), &sent{
 			typ:    protocol.MsgClose,
@@ -975,7 +944,7 @@ func (rw *rewriter) resolve(st *namedStmt, client string, m *sent) string {
 	}
 	note := func(server string) string {
 		m.server, m.client = server, client
-		m.stale = rw.staleFunc(st, client, server)
+		m.stale = rw.staleFunc(st, server)
 		return server
 	}
 	if name, ok := rw.parsedBy[st]; ok {
@@ -990,13 +959,11 @@ func (rw *rewriter) resolve(st *namedStmt, client string, m *sent) string {
 	// A shared statement is fine to use in the context it was parsed in, or
 	// one like it: Postgres parses it again if the search_path changed since,
 	// or the tables did. Not once the session's context is its own.
+	// A copy that may not return what the client saw described is replayed
+	// instead, and the replay checked.
 	if rw.sharedOK() {
-		if name, ok := rw.present(st.key); ok {
-			note(name)
-			if check {
-				rw.verifyShape(st, name, m)
-			}
-			return name
+		if name, ok := rw.present(st.key); ok && (!check || rw.shapeKnown(st, name)) {
+			return note(name)
 		}
 	}
 	parse := encode(nil, &pgproto3.Parse{Name: "", Query: st.sql, ParameterOIDs: st.oids})
@@ -1034,19 +1001,15 @@ func (rw *rewriter) resolve(st *namedStmt, client string, m *sent) string {
 
 // staleFunc returns what to do when the server says server, conn's name for
 // the client's statement st, is gone (26000) or out of date (0A000): stop
-// handing it out, everywhere for 0A000, and if the client only got st through
-// a stand-in, forget its name too. The client never really parsed it, and
-// its next Parse of the name has to be a real one, not a 42P05.
-func (rw *rewriter) staleFunc(st *namedStmt, client, server string) func(string) {
+// handing it out, and for 0A000 stop handing out every older copy, on every
+// connection, so the client's re-prepare doesn't meet another one.
+func (rw *rewriter) staleFunc(st *namedStmt, server string) func(string) {
 	cache, ss := rw.cache, rw.ss
 	return func(code string) {
 		cache.Drop(st.key, server)
 		ss.dropPrivate(st, server)
 		if code == "0A000" {
 			backend.MarkStale(st.key)
-		}
-		if st.standIn {
-			ss.undoParse(client, st)
 		}
 	}
 }

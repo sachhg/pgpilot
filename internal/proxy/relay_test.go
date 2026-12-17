@@ -135,20 +135,6 @@ func TestRelayResponses_ErrorSkipsTheRestOfTheUnit(t *testing.T) {
 	}
 }
 
-func TestRelayResponses_StandInAnswersAsParseComplete(t *testing.T) {
-	tr := newTracker()
-	tr.push(&sent{typ: 'C', standIn: true}, &sent{typ: 'S'})
-	in := backendWire(t, &pgproto3.CloseComplete{}, &pgproto3.ReadyForQuery{TxStatus: 'I'})
-	var dst bytes.Buffer
-	if _, err := relayResponses(&dst, bytes.NewReader(in), tr, false); err != nil {
-		t.Fatal(err)
-	}
-	want := backendWire(t, &pgproto3.ParseComplete{}, &pgproto3.ReadyForQuery{TxStatus: 'I'})
-	if !bytes.Equal(dst.Bytes(), want) {
-		t.Errorf("relayed %x\nwant %x", dst.Bytes(), want)
-	}
-}
-
 // relayError relays one ErrorResponse answering m, then a ReadyForQuery, and
 // returns the error the client got.
 func relayError(t *testing.T, m *sent, e *pgproto3.ErrorResponse) *pgproto3.ErrorResponse {
