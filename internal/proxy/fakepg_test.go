@@ -373,8 +373,9 @@ type fakeCluster struct {
 
 // startFakeCluster runs a routing proxy over fake backends. The registry polls
 // every pollEvery; a long interval freezes what it saw first, so a test can
-// break a backend without the registry noticing.
-func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration) *fakeCluster {
+// break a backend without the registry noticing. opts adjust the proxy config
+// before the proxy starts.
+func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration, opts ...func(*Config)) *fakeCluster {
 	t.Helper()
 	fc := &fakeCluster{
 		primary: startFakePG(t, "primary", false),
@@ -407,10 +408,14 @@ func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration) *fakeC
 		{Name: "replica2", Addr: fc.r2.addr()},
 	})
 
-	srv := New(Config{
+	pcfg := Config{
 		ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Registry: fc.registry,
 		Policy: router.NewRoundRobin(), Metrics: fc.metrics, Logger: discardLogger(),
-	})
+	}
+	for _, opt := range opts {
+		opt(&pcfg)
+	}
+	srv := New(pcfg)
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)

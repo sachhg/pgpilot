@@ -1,11 +1,13 @@
 // Package proxy is pgpilot's client-facing server. It accepts client
-// connections, refuses TLS, authenticates each client with SCRAM-SHA-256,
-// acquires a pooled backend connection for the client's (user, database), and
-// relays protocol messages between them for the life of the session.
+// connections, runs TLS with them when configured, authenticates each client
+// with SCRAM-SHA-256, acquires a pooled backend connection for the client's
+// (user, database), and relays protocol messages between them for the life of
+// the session.
 package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,6 +44,11 @@ type Config struct {
 	Metrics *metrics.Metrics
 	// Logger receives structured logs. Nil selects slog.Default.
 	Logger *slog.Logger
+	// TLS is the server config for client TLS, typically from
+	// tlsconf.Server.Config so it picks up reloads. Nil turns TLS off: every
+	// SSLRequest gets N. When set, Users.TLS.Mode chooses between allow (the
+	// default) and require, and "disable" turns it off again.
+	TLS *tls.Config
 }
 
 // Server is pgpilot's client-facing proxy. Construct it with New, then call
@@ -51,6 +58,7 @@ type Server struct {
 	log     *slog.Logger
 	policy  router.Policy
 	metrics *metrics.Metrics
+	tlsMode string
 
 	sessions atomic.Uint64
 	wg       sync.WaitGroup
@@ -69,7 +77,20 @@ func New(cfg Config) *Server {
 	if m == nil {
 		m = metrics.New()
 	}
-	return &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m}
+	return &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m, tlsMode: resolveTLSMode(cfg)}
+}
+
+// resolveTLSMode works out the TLS mode from the injected TLS config and the
+// mode in the config file.
+func resolveTLSMode(cfg Config) string {
+	switch {
+	case cfg.TLS == nil:
+		return config.TLSDisable
+	case cfg.Users == nil || cfg.Users.TLS.Mode == "":
+		return config.TLSAllow
+	default:
+		return cfg.Users.TLS.Mode
+	}
 }
 
 // resolvePolicy returns cfg.Policy, or constructs the policy named in the config
@@ -167,6 +188,10 @@ func (s *Server) handle(ctx context.Context, client net.Conn) {
 		metrics:  s.metrics,
 		log:      log,
 		tracker:  &protocol.TxTracker{},
+		tlsMode:  s.tlsMode,
+	}
+	if s.tlsMode != config.TLSDisable {
+		sess.tlsConfig = s.cfg.TLS
 	}
 	if err := sess.serve(ctx); err != nil {
 		log.Warn("session closed", "error", err)
