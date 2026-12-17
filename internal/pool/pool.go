@@ -133,7 +133,7 @@ func (p *Pool) Acquire(ctx context.Context) (Conn, error) {
 			c, err := p.cfg.New(ctx)
 			if err != nil {
 				p.mu.Lock()
-				p.open--
+				p.freeSlotLocked()
 				p.mu.Unlock()
 				return nil, err
 			}
@@ -166,7 +166,9 @@ func (p *Pool) Acquire(ctx context.Context) (Conn, error) {
 
 // checkReused health-checks a reused connection. On failure it discards the
 // connection (closes it and frees its slot) and returns ok=false so the caller
-// tries again.
+// tries again. It doesn't wake a waiter: the caller takes the freed slot on
+// its next pass through Acquire, and if it can't (its dial fails, say), that
+// path hands the slot on.
 func (p *Pool) checkReused(ctx context.Context, c Conn) (Conn, bool) {
 	if p.cfg.Ping == nil {
 		return c, true
@@ -265,21 +267,25 @@ func (p *Pool) Discard(c Conn) {
 		return
 	}
 	p.mu.Lock()
+	p.freeSlotLocked()
+	p.mu.Unlock()
+	_ = c.Close()
+}
+
+// freeSlotLocked gives up a connection's slot. A waiter would otherwise sit
+// until its timeout, since only Release hands out connections, so the first
+// one is woken to open a connection itself. p.mu must be held.
+func (p *Pool) freeSlotLocked() {
 	p.open--
-	// The slot is free now. A waiter would otherwise sit until its timeout,
-	// since only Release hands out connections, so wake one to open a new
-	// connection itself.
 	if !p.closed && len(p.waiters) > 0 {
 		w := p.waiters[0]
 		p.waiters = p.waiters[1:]
 		w <- slotFreed{}
 	}
-	p.mu.Unlock()
-	_ = c.Close()
 }
 
-// slotFreed is what Discard hands a waiter: not a connection, just word
-// that there's room to open one.
+// slotFreed is what a waiter gets when a slot frees up without a connection
+// to hand over: not a connection, just word that there's room to open one.
 type slotFreed struct{}
 
 func (slotFreed) Close() error { return nil }
@@ -363,7 +369,7 @@ func (p *Pool) reapOnce() {
 	kept := make([]idleConn, 0, len(p.idle))
 	for _, ic := range p.idle {
 		if now.Sub(ic.idleSince) >= p.cfg.IdleTimeout {
-			p.open--
+			p.freeSlotLocked()
 			toClose = append(toClose, ic.conn)
 		} else {
 			kept = append(kept, ic)
