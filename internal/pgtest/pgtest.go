@@ -252,9 +252,15 @@ func (s *Server) session(conn net.Conn, info *Conn, params []byte) error {
 		}
 		switch m := msg.(type) {
 		case *pgproto3.Query:
-			if strings.TrimSpace(m.String) == ";" {
+			switch {
+			case strings.TrimSpace(m.String) == ";":
 				be.Send(&pgproto3.EmptyQueryResponse{})
-			} else {
+			case strings.Contains(m.String, "pg_prepared_statements"):
+				// The pool's ping, counting statements made with SQL PREPARE.
+				be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("count"), DataTypeOID: 20, DataTypeSize: 8, TypeModifier: -1}}})
+				be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("0")}})
+				be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+			default:
 				fields := make([]pgproto3.FieldDescription, len(s.opts.Row))
 				values := make([][]byte, len(s.opts.Row))
 				for i, v := range s.opts.Row {

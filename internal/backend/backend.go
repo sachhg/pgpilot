@@ -239,9 +239,6 @@ var discardKeepingStatements = plantedCount + "; " +
 	"SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES; " +
 	deallocateWhere("from_sql OR name OPERATOR(pg_catalog.!~) '^"+StatementPrefix+"[0-9]+$'")
 
-// dropSQLStatements deallocates what SQL PREPARE made and nothing else.
-var dropSQLStatements = plantedCount + "; " + deallocateWhere("from_sql")
-
 // DiscardKeepingStatements clears session state like DiscardAll but leaves the
 // shared prepared statements pgpilot created, and their plans, in place for
 // the next client. Transaction pooling uses it between transactions when it
@@ -250,14 +247,6 @@ var dropSQLStatements = plantedCount + "; " + deallocateWhere("from_sql")
 // safe to share.
 func (c *Conn) DiscardKeepingStatements(ctx context.Context) error {
 	return c.resetStatements(ctx, discardKeepingStatements)
-}
-
-// DropSQLStatements deallocates every statement made with SQL PREPARE, for a
-// connection whose session ran something pgpilot can't see into (a DO block,
-// a procedure, a function it doesn't know). Routing mode runs it before such
-// a connection goes back to the pool.
-func (c *Conn) DropSQLStatements(ctx context.Context) error {
-	return c.resetStatements(ctx, dropSQLStatements)
 }
 
 func (c *Conn) resetStatements(ctx context.Context, sql string) error {
@@ -291,13 +280,36 @@ func isNoPlpgsql(err error) bool {
 	return errors.As(err, &se) && se.Code == "42704" && strings.Contains(se.Message, "plpgsql")
 }
 
-// Ping checks the connection is alive and at a clean ReadyForQuery state by
-// running a no-op query. It is suitable as a pool health check.
+// pingSQL is the pool's check on a connection it's about to hand out again.
+// Besides showing the connection is alive, it counts statements made with SQL
+// PREPARE. A session that returned the connection cleanly never leaves one:
+// a visible PREPARE pins the session, and a pinned connection is reset with
+// DISCARD ALL. So one that's there was hidden from pgpilot, in a DO block, a
+// function or a trigger, and it may sit under one of pgpilot's statement
+// names, waiting for the next session to run it. Like any simple query it
+// drops the unnamed statement and keeps named ones.
+const pingSQL = "SELECT pg_catalog.count(*) FROM pg_catalog.pg_prepared_statements WHERE from_sql"
+
+// ErrHiddenStatements is Ping's error for a connection that holds statements
+// made with SQL PREPARE behind pgpilot's back. The pool discards it.
+var ErrHiddenStatements = errors.New("backend: connection holds statements made with SQL PREPARE")
+
+// Ping checks the connection is alive and at a clean ReadyForQuery state, and
+// that nothing hidden from pgpilot prepared statements on it (see pingSQL).
+// It's one round trip, and it works on a hot standby. It is the pool's health
+// check: any error discards the connection.
 func (c *Conn) Ping(ctx context.Context) error {
 	fe, restore := c.frontend(ctx)
 	defer restore()
-	if err := runSimple(fe, ";"); err != nil {
+	row, err := runSimpleRow(fe, pingSQL)
+	if err != nil {
 		return fmt.Errorf("backend: ping: %w", err)
+	}
+	if len(row) != 1 {
+		return fmt.Errorf("backend: ping: unexpected reply %q", row)
+	}
+	if row[0] != "0" {
+		return ErrHiddenStatements
 	}
 	return nil
 }

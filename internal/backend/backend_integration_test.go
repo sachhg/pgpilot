@@ -4,6 +4,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -74,11 +75,12 @@ func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 	}
 	c.stmts.Add(KeyFor("SELECT 1", nil), "pgpilot_1")
 
-	if err := c.Ping(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if err := c.DiscardKeepingStatements(ctx); err != nil {
 		t.Fatalf("DiscardKeepingStatements: %v", err)
+	}
+	// The order the pool runs them in: reset on release, ping on reuse.
+	if err := c.Ping(ctx); err != nil {
+		t.Fatal(err)
 	}
 	row, err := c.QueryRow(ctx, "SELECT current_setting('work_mem'), to_regclass('pg_temp.kept_tmp') IS NULL, (SELECT count(*) FROM pg_listening_channels())")
 	if err != nil {
@@ -108,15 +110,14 @@ func TestDiscardKeepingStatements_KeepsOnlyPreparedStatements(t *testing.T) {
 }
 
 // A statement planted under one of pgpilot's names, through a DO block, is
-// dropped by either reset, and the cache, which can't be trusted any more,
-// is cleared.
+// dropped by the reset between transactions, and the cache, which can't be
+// trusted any more, is cleared.
 func TestStatementResets_ClearTheCacheWhenSomethingWasPlanted(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		reset func(*Conn, context.Context) error
 	}{
 		{"between transactions", (*Conn).DiscardKeepingStatements},
-		{"statements only", (*Conn).DropSQLStatements},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -206,8 +207,43 @@ func TestStatementResets_FallBackWithoutPlpgsql(t *testing.T) {
 	if !c.noDO {
 		t.Error("the connection didn't remember it has no PL/pgSQL")
 	}
-	if err := c.DropSQLStatements(ctx); err != nil {
-		t.Errorf("DropSQLStatements: %v", err)
+}
+
+// The pool's ping fails a connection that holds a statement made with SQL
+// PREPARE, which only something hidden from pgpilot leaves behind, and passes
+// a clean one, on the primary and on a hot standby alike.
+func TestPing_FailsOnHiddenStatements(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, addr := range []string{primaryAddr, "127.0.0.1:55433", "127.0.0.1:55434"} {
+		c, err := Dial(ctx, addr, "pgpilot", "pgpilot", "pgpilot")
+		if err != nil {
+			t.Fatalf("Dial %s: %v (is `make up` running?)", addr, err)
+		}
+		if err := c.Ping(ctx); err != nil {
+			t.Errorf("%s: clean ping: %v", addr, err)
+		}
+		fe, restore := c.frontend(ctx)
+		// A protocol-level statement is fine: that's what pgpilot makes.
+		fe.Send(&pgproto3.Parse{Name: "pgpilot_1", Query: "SELECT 1"})
+		fe.Send(&pgproto3.Sync{})
+		if err := fe.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := readToReady(fe); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Ping(ctx); err != nil {
+			t.Errorf("%s: ping with a protocol-level statement: %v", addr, err)
+		}
+		if err := runSimple(fe, "DO $$ BEGIN EXECUTE 'PREPARE pgpilot_2 AS SELECT 666'; END $$"); err != nil {
+			t.Fatal(err)
+		}
+		restore()
+		if err := c.Ping(ctx); !errors.Is(err, ErrHiddenStatements) {
+			t.Errorf("%s: ping with a hidden PREPARE: %v, want ErrHiddenStatements", addr, err)
+		}
+		_ = c.Close()
 	}
 }
 
