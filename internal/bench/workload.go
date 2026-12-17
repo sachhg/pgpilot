@@ -15,10 +15,33 @@ type Workload struct {
 	WriteRatio float64
 	// Rows is the size of the bench table (the id space reads and writes hit).
 	Rows int
+	// ExecMode is how pgx sends each statement: one of the ExecMode* names.
+	// Empty means ExecModeSimple, which is what every v0.1.0 result used.
+	ExecMode string
 }
 
+// The pgx query exec modes the load generator can drive. Each one puts a
+// different kind of traffic through the proxy.
+const (
+	// ExecModeSimple sends a simple Query message with the arguments
+	// interpolated client-side. No extended protocol at all.
+	ExecModeSimple = "simple"
+	// ExecModeCacheStatement is pgx's default: each SQL is prepared once per
+	// connection as a named statement, then only Bind/Execute go out.
+	ExecModeCacheStatement = "cache-statement"
+	// ExecModeCacheDescribe describes each SQL once per connection and then
+	// sends it on the unnamed statement (Parse/Bind/Execute) every time.
+	ExecModeCacheDescribe = "cache-describe"
+	// ExecModeDescribeExec runs on the unnamed statement with a Describe round
+	// trip before every execution.
+	ExecModeDescribeExec = "describe-exec"
+	// ExecModeExec runs on the unnamed statement in one round trip, with no
+	// Describe.
+	ExecModeExec = "exec"
+)
+
 // isWrite decides whether the n-th transaction on a worker (0-based) is a write.
-// Writes are spread deterministically by ratio — no RNG — so the read/write mix
+// Writes are spread deterministically by ratio, with no RNG, so the read/write mix
 // of a run is reproducible: a write occurs exactly when floor(n*ratio) advances.
 func (w Workload) isWrite(n int) bool {
 	if w.WriteRatio <= 0 {

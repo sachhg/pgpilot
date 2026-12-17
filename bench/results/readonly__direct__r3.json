@@ -1,0 +1,13 @@
+{
+  "target": "direct",
+  "exec_mode": "simple",
+  "duration": 20000064959,
+  "transactions": 717678,
+  "errors": 0,
+  "tps": 35883.78345126554,
+  "mean": 445784,
+  "p50": 430583,
+  "p95": 616875,
+  "p99": 821958,
+  "fence_fallback_rate": 0
+}

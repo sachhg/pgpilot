@@ -1,0 +1,13 @@
+{
+  "target": "pgbouncer",
+  "exec_mode": "cache-statement",
+  "duration": 20000117000,
+  "transactions": 612137,
+  "errors": 0,
+  "tps": 30606.670950974938,
+  "mean": 522670,
+  "p50": 518625,
+  "p95": 689250,
+  "p99": 797792,
+  "fence_fallback_rate": 0
+}

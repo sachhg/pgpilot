@@ -1,7 +1,7 @@
 // Package bench is pgpilot's benchmark harness: a concurrent, read-heavy
 // workload generator and the statistics and chart helpers that turn its raw
 // per-transaction latencies into comparable results. It exists to measure
-// pgpilot against a direct connection and against pgbouncer — throughput,
+// pgpilot against a direct connection and against pgbouncer: throughput,
 // latency percentiles, and, for pgpilot, the fence-fallback rate under lag.
 package bench
 
@@ -14,6 +14,9 @@ import (
 type Result struct {
 	// Target names what was benchmarked ("direct", "pgpilot", "pgbouncer").
 	Target string `json:"target"`
+	// ExecMode is the pgx exec mode the run used (see the ExecMode* names).
+	// Results written before it existed leave it empty; those were simple.
+	ExecMode string `json:"exec_mode,omitempty"`
 	// Duration is the wall-clock time the workload ran.
 	Duration time.Duration `json:"duration"`
 	// Transactions is the count of successful transactions.

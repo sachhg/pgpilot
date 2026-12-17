@@ -586,6 +586,12 @@ func (s *session) trackBackend(msgType byte, body []byte) error {
 	return nil
 }
 
+// errSilentClose means the client closed the connection without sending a
+// byte. TCP health checks (a Kubernetes tcpSocket probe, a load balancer) do
+// this all day, so it's logged at debug level. Postgres stays quiet about it
+// for the same reason.
+var errSilentClose = errors.New("client closed the connection without sending anything")
+
 // negotiateStartup reads startup packets until the client sends a
 // StartupMessage or CancelRequest, and returns that packet. On the way it
 // answers an SSLRequest with S and runs the TLS handshake (or with N when TLS
@@ -596,6 +602,9 @@ func (s *session) trackBackend(msgType byte, body []byte) error {
 func (s *session) negotiateStartup(ctx context.Context) (startupPacket, error) {
 	var first [1]byte
 	if _, err := io.ReadFull(s.client, first[:]); err != nil {
+		if errors.Is(err, io.EOF) {
+			return startupPacket{}, errSilentClose
+		}
 		return startupPacket{}, err
 	}
 	sslDone, gssDone := false, false

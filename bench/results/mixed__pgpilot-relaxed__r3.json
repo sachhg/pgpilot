@@ -1,0 +1,13 @@
+{
+  "target": "pgpilot-relaxed",
+  "exec_mode": "simple",
+  "duration": 20000243459,
+  "transactions": 232025,
+  "errors": 0,
+  "tps": 11601.108780282873,
+  "mean": 1378942,
+  "p50": 1202375,
+  "p95": 2486584,
+  "p99": 3407792,
+  "fence_fallback_rate": 0
+}

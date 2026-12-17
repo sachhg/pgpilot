@@ -1,0 +1,13 @@
+{
+  "target": "direct",
+  "exec_mode": "cache-statement",
+  "duration": 20000037625,
+  "transactions": 589482,
+  "errors": 0,
+  "tps": 29474.044551953684,
+  "mean": 542753,
+  "p50": 413542,
+  "p95": 1339166,
+  "p99": 1838666,
+  "fence_fallback_rate": 0
+}

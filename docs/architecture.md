@@ -14,21 +14,23 @@ decision has an [ADR](adr/), indexed in [`docs/adr/README.md`](adr/README.md).
 | Package | Responsibility |
 | --- | --- |
 | `cmd/pgpilot` | Entry point: load config, build the backend dialer, manager/registry/policy/metrics and client TLS, serve the proxy and the metrics endpoint, reload replicas and both TLS configs on `SIGHUP`. |
-| `internal/proxy` | The client-facing server and per-session state machine: TLS negotiation (SSLRequest, direct TLS, `allow`/`require`), SCRAM auth, per-query classification, routing, fencing, failover, and cancel requests. |
+| `internal/proxy` | The client-facing server and per-session state machine: startup (SSLRequest, direct TLS, `allow`/`require`, protocol 3.2 negotiated down to 3.0), SCRAM auth, simple-query and extended-batch routing, named statement renaming and replay, fencing, failover, and cancel requests. |
 | `internal/protocol` | Wire-message framing and the transaction-status tracker, over `pgproto3`. |
 | `internal/scram` | SCRAM-SHA-256, both the server side (verify clients) and the client side (authenticate to backends). |
-| `internal/backend` | The `Dialer` that opens every backend connection (TCP, SSLRequest and TLS per `backend_tls`) and sends cancel requests the same way, and the `Manager` of per-`(user, database, address)` connection pools; a `Conn` is a SCRAM-authenticated backend connection. |
+| `internal/backend` | The `Dialer` that opens every backend connection (TCP, SSLRequest and TLS per `backend_tls`, SCRAM with the server's signature checked) and sends cancel requests the same way, and the `Manager` of per-`(user, database, address)` connection pools. A `Conn` is an authenticated backend connection with its cache of pgpilot's prepared statements and the reset that runs between transactions. |
 | `internal/pool` | A bounded, health-checked connection pool with backpressure and idle reaping. |
 | `internal/config` | JSON configuration: listen/primary/replicas/users, pool, health, fencing, routing, observability, client and backend TLS. |
 | `internal/tlsconf` | Loads TLS material for both sides: the server cert, key and client CA the proxy serves clients with, and the backend CA, client cert and mode the dialer uses. Both pick up `SIGHUP` reloads. |
 | `internal/classify` | Read-vs-write classification from the pg_query parse tree, plus query fingerprints. |
-| `internal/detect` | Detection of features that break transaction pooling (temp tables, `LISTEN`, session GUCs, SQL-level `PREPARE`). |
+| `internal/detect` | Detection of statements that leave session state behind (temp tables, `LISTEN`, `SET` and `set_config`, session advisory locks, `WITH HOLD` cursors, SQL-level `PREPARE`), so the session pins. |
+| `internal/pgtree` | Shared helpers for walking pg_query parse trees, used by `classify` and `detect`. |
 | `internal/registry` | Background health poller: per-backend role, replication lag, and a circuit breaker. |
 | `internal/router` | The routing policy that picks among eligible replicas: round-robin, least-in-flight, or latency-scored. |
 | `internal/metrics` | Prometheus instrumentation and the scrape-time state collector. |
 | `internal/faultproxy` | Test-only TCP fault injector (blackhole, sever, latency). |
 | `internal/pgtest` | Test-only fake Postgres that speaks SSLRequest and TLS and records cancel requests, for tests of anything that dials. |
-| `internal/bench` | Benchmark harness: workload runner, statistics, and SVG charts. |
+| `internal/tlsconf/tlstest` | Test-only helper that makes throwaway CAs and certs. |
+| `internal/bench` | Benchmark harness: workload runner (simple, unnamed and named statements), statistics, and SVG charts. Driven by `cmd/loadgen` and `cmd/benchreport`. |
 
 ## Session lifecycle
 
@@ -65,9 +67,20 @@ sequenceDiagram
 ```
 
 pgpilot authenticates the client itself and doesn't hold a backend connection
-until the first query, so an idle client doesn't tie up a backend. A
-PostgreSQL 17 client using `sslnegotiation=direct` skips the SSLRequest and
-opens with the TLS handshake. Rationale:
+until the first query, so an idle client doesn't tie up a backend. A few
+startup variations:
+
+- A PostgreSQL 17 client using `sslnegotiation=direct` skips the SSLRequest
+  and opens with the TLS handshake.
+- GSSENCRequest gets `N`, and the client carries on with TLS or cleartext.
+- A client asking for protocol 3.2 gets NegotiateProtocolVersion with 3.0,
+  as Postgres sends, and the session runs at 3.0.
+- A CancelRequest as the first packet isn't a session at all (see
+  [Cancel requests](#cancel-requests)).
+- Everything up to AuthenticationOk has to finish within
+  `authentication_timeout` (60s by default).
+
+Rationale:
 [ADR 0004](adr/0004-auth-termination-and-pooling.md),
 [ADR 0015](adr/0015-client-tls.md).
 
@@ -100,6 +113,13 @@ flowchart TD
     ADV --> REL
 ```
 
+- **Extended batches**: everything up to a Sync is classified from its Parse
+  messages and routed as one unit. Batches a client pipelines stay on one
+  backend so replies come back in order. A batch that sends Flush before
+  Sync goes to the primary, since the rest of it isn't visible yet. If a
+  batch lands on a backend that doesn't have the session's unnamed or named
+  statement, pgpilot parses it there first and drops the extra
+  ParseComplete.
 - **Classification** works from the parse tree, never string matching.
   Data-modifying CTEs, row locks, volatile functions, and `EXPLAIN ANALYZE` all
   come out as writes. [ADR 0006](adr/0006-query-classification.md).
@@ -143,14 +163,16 @@ Backends are pooled per `(user, database, address)`, and every connection is
 SCRAM-authenticated. Every backend connection, pooled or the health poller's,
 is opened by one `backend.Dialer`, which sends SSLRequest and runs TLS as
 `backend_tls.mode` says (default `prefer`, like libpq). A `SIGHUP` swaps the
-backend TLS settings for the next connection.
+backend TLS settings for the next connection, and connections dialed under the
+old ones are replaced as they come free.
 [ADR 0016](adr/0016-backend-tls.md). `pool.mode` is either `session` (a client holds a backend
 for its whole session) or `transaction` (a backend goes back to the pool
 between transactions). In transaction mode, pg_query detection pins any session
 that uses a feature transaction pooling would break. Each backend connection
 keeps the prepared statements pgpilot made on it, up to
-`pool.max_prepared_statements`, and the reset between transactions leaves them
-in place.
+`pool.max_prepared_statements`. The reset between transactions does what
+`DISCARD ALL` does but leaves those in place, and the check on a reused
+connection discards one that holds a statement pgpilot didn't make.
 [ADR 0005](adr/0005-transaction-pooling-and-feature-detection.md).
 
 A background registry polls each backend for its role and replication lag,
@@ -160,14 +182,19 @@ replica set live. [ADR 0007](adr/0007-replica-registry-and-health.md).
 ## Observability
 
 When `observability.metrics_addr` is set, pgpilot serves Prometheus metrics
-(sessions, routing decisions, fence fallbacks, read failovers, cancel requests,
-per-target query latency, per-backend lag and pool saturation), plus `pprof` if you turn it on.
+(sessions, TLS sessions and failures on both sides, routing decisions, fence
+fallbacks, read failovers, cancel requests, per-target query latency,
+per-backend lag and pool saturation), plus `pprof` if you turn it on.
 Every routing decision is logged at debug with a session id.
 [ADR 0010](adr/0010-observability.md).
 
 ## Deployment
 
 A multi-stage [`Dockerfile`](../Dockerfile) builds pgpilot (with cgo, for
-pg_query). [`k8s/`](../k8s/) has the Kubernetes manifests: a `Secret` holding
+pg_query) into a distroless, non-root image. Pushing a `v*` tag runs
+[`release.yml`](../.github/workflows/release.yml), which builds the binaries
+natively for linux/amd64, linux/arm64 and darwin/arm64, attaches them with a
+`SHA256SUMS` file to a draft GitHub release, and pushes a multi-arch
+`ghcr.io/sachhg/pgpilot` image. [`k8s/`](../k8s/) has the Kubernetes manifests: a `Secret` holding
 the whole config (it carries user passwords, so it isn't a ConfigMap), a
 `Deployment`, and a `Service`. See the [deployment guide](../k8s/README.md).

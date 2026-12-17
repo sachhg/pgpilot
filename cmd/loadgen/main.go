@@ -3,6 +3,11 @@
 // write workload against a connection string (a direct backend, pgpilot, or
 // pgbouncer) and prints the throughput and latency percentiles. Given pgpilot's
 // /metrics URL it also reports the fence-fallback rate observed during the run.
+//
+// -exec-mode picks how pgx sends each statement: simple (the default, and what
+// the v0.1.0 results used), cache-statement (pgx's own default, which prepares
+// named statements), cache-describe, describe-exec or exec (the last three use
+// the unnamed statement).
 package main
 
 import (
@@ -37,10 +42,15 @@ func run() error {
 	target := flag.String("target", "pgpilot", "label for the target under test")
 	metricsURL := flag.String("metrics-url", "", "pgpilot /metrics URL, to report the fence-fallback rate")
 	jsonOut := flag.Bool("json", false, "emit the result as JSON")
+	execMode := flag.String("exec-mode", bench.ExecModeSimple,
+		"pgx exec mode: simple, cache-statement, cache-describe, describe-exec or exec")
 	flag.Parse()
 
 	if *conn == "" {
 		return fmt.Errorf("-conn is required")
+	}
+	if _, err := bench.ExecModeFor(*execMode); err != nil {
+		return err
 	}
 	ctx := context.Background()
 
@@ -58,6 +68,7 @@ func run() error {
 			Connections: *conns,
 			WriteRatio:  *writeRatio,
 			Rows:        *rows,
+			ExecMode:    *execMode,
 		})
 		if err != nil {
 			return err
@@ -76,8 +87,8 @@ func output(res bench.Result, asJSON bool) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(res)
 	}
-	fmt.Printf("%-10s  tps=%.0f  p50=%s  p95=%s  p99=%s  mean=%s  ok=%d  err=%d",
-		res.Target, res.TPS, dur(res.P50), dur(res.P95), dur(res.P99), dur(res.Mean),
+	fmt.Printf("%-10s  mode=%s  tps=%.0f  p50=%s  p95=%s  p99=%s  mean=%s  ok=%d  err=%d",
+		res.Target, res.ExecMode, res.TPS, dur(res.P50), dur(res.P95), dur(res.P99), dur(res.Mean),
 		res.Transactions, res.Errors)
 	if res.FenceFallbackRate > 0 {
 		fmt.Printf("  fence-fallback=%.1f%%", res.FenceFallbackRate*100)

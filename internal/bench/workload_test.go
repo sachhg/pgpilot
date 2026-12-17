@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestWorkload_IsWrite_Ratio(t *testing.T) {
@@ -51,3 +53,20 @@ func TestWorkload_IsWrite_Extremes(t *testing.T) {
 
 // Compile-time reminder that Workload carries the fields the runner reads.
 var _ = Workload{Duration: time.Second, Connections: 1, WriteRatio: 0.2, Rows: 100}
+
+func TestExecModeFor(t *testing.T) {
+	for _, name := range []string{"", ExecModeSimple, ExecModeCacheStatement, ExecModeCacheDescribe, ExecModeDescribeExec, ExecModeExec} {
+		if _, err := ExecModeFor(name); err != nil {
+			t.Errorf("ExecModeFor(%q): %v", name, err)
+		}
+	}
+	if m, _ := ExecModeFor(""); m != pgx.QueryExecModeSimpleProtocol {
+		t.Errorf("empty exec mode = %v, want simple protocol (what v0.1.0 used)", m)
+	}
+	if m, _ := ExecModeFor(ExecModeCacheStatement); m != pgx.QueryExecModeCacheStatement {
+		t.Errorf("cache-statement = %v, want pgx's named-statement mode", m)
+	}
+	if _, err := ExecModeFor("prepared"); err == nil {
+		t.Error("ExecModeFor(\"prepared\") should fail")
+	}
+}

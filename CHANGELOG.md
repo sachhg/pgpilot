@@ -7,202 +7,185 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+pgpilot now routes what real drivers send. Extended-protocol traffic, unnamed
+and named prepared statements alike, gets the same read/write routing and
+fencing as simple queries, so pgx, pgjdbc, psycopg 3 and node-postgres no
+longer pin to the primary. pgpilot also talks TLS on both sides, forwards
+cancel requests, and ships as release binaries and a container image on
+GHCR.
+
+### Upgrading from 0.1.0
+
+- **Trust auth is refused by default.** pgpilot now makes each backend prove
+  it knows the password. If `pg_hba.conf` lets the users pgpilot connects as
+  in with `trust`, set `"backend_auth": {"allow_trust": true}` before you
+  upgrade, or pgpilot can't reach those backends.
+- **Backend TLS defaults to `prefer`.** pgpilot sends SSLRequest to every
+  backend and uses TLS when the server offers it. Servers with `ssl=off` keep
+  working in cleartext. `prefer` doesn't check the cert; set
+  `backend_tls.mode` to `verify-full` for that, or to `disable` for 0.1.0's
+  behavior.
+- **Extended-protocol reads go to replicas now.** In 0.1.0 any session that
+  used the extended protocol (pgx's default, pgjdbc, psycopg 3) pinned to the
+  primary. Those reads now route to replicas behind the fence like any other
+  read, so replica load goes up. `pool.max_prepared_statements: 0` puts named
+  statements back on the pinned path.
+- **`pgpilot_sessions_opened_total` counts less.** Cancel connections, and
+  connections that close before sending a startup packet (a failed TLS
+  handshake, a TCP health check), aren't sessions any more. The same goes for
+  `pgpilot_sessions_active` and the "session opened" log line. Dashboards that
+  alert on session rate may see it drop. A connection that closes without
+  sending a byte, like a TCP probe, is logged at debug level only.
+- **`authentication_timeout` is new and defaults to 60s,** like Postgres. A
+  client that hasn't finished the TLS handshake, StartupMessage and SCRAM by
+  then is dropped. 0.1.0 waited forever.
+- **The transaction-mode reset changed.** It used to run `DISCARD ALL`. It now
+  does everything `DISCARD ALL` does except drop pgpilot's own shared
+  statements, which stay on the connection for the next client and show up in
+  `pg_prepared_statements` as `pgpilot_<n>`. Anything made with SQL `PREPARE`
+  is still dropped. The reset uses PL/pgSQL and falls back to `DISCARD ALL`
+  without it. A pooled connection holding a prepared statement pgpilot didn't
+  make (a `PREPARE` inside a DO block, say) is now closed instead of reused.
+- **Session-state reads pin the session.** A read like
+  `SELECT set_config('app.tenant', $1, false)` or `pg_advisory_lock(...)` now
+  runs on the primary and pins the session, so the setting can't leak to
+  another client. Expect more `pinned` routing decisions if your app does
+  this.
+- **The container image is published** at `ghcr.io/sachhg/pgpilot` (amd64 and
+  arm64), and `k8s/deployment.yaml` pulls `ghcr.io/sachhg/pgpilot:0.2.0`
+  instead of a locally built `pgpilot:0.1.0`.
+- **`pgpilot -version` prints more,** for example
+  `pgpilot 0.2.0 (commit 1a2b3c4, go1.27.1 linux/amd64)`. Scripts that parse
+  it may need a tweak.
+
 ### Added
 
-- CI runs `make smoke` and `make itest` against the docker-compose cluster on
-  every push and pull request, so the integration suite no longer only runs on
-  a laptop.
-- Release pipeline (Phase 19): pushing a `v*` tag builds cgo binaries natively
-  for linux/amd64, linux/arm64, and darwin/arm64, packages them as
-  `pgpilot_<version>_<os>_<arch>.tar.gz` with a `SHA256SUMS` file, and attaches
-  them to a draft GitHub release. The same workflow builds the container image
-  natively on amd64 and arm64 and pushes a multi-arch
-  `ghcr.io/sachhg/pgpilot:<version>` (and `:latest`). Pull requests that touch
-  the build run every job but publish nothing.
-- `pgpilot -version` now prints the commit and Go version along with the
-  version. `make build` stamps them in from `git describe`; a plain
-  `go build` reports `dev`.
-- Extended-protocol routing (Phase 14): batches that use the unnamed
-  statement are routed instead of pinning the session to the primary. Each
-  batch up to Sync is classified from its unnamed Parse messages and routed
-  like a simple query: writes to the primary, reads to an eligible replica
-  behind the fence, transactions held on one backend, read failover before any
-  reply is relayed. Pipelined batches stay on one backend, and the session's
-  unnamed statement is replayed on a backend that doesn't have it. That covers
-  pgx in exec, describe-exec and cache-describe modes, node-postgres, and the
-  first executions of a query in pgjdbc and psycopg 3. Named prepared
-  statements still pin to the primary, which includes pgx's default
+- **Extended-protocol routing.** Each batch up to Sync is classified from its
+  Parse messages and routed like a simple query: writes to the primary, reads
+  to an eligible replica behind the fence, transactions on one backend, and
+  read failover before any reply goes back. Pipelined batches stay on one
+  backend so replies come back in order. A batch that sends Flush before Sync
+  goes to the primary, counted under a new `flush` routing reason. Transaction
+  pooling multiplexes these batches too. See
+  [ADR 0013](docs/adr/0013-extended-protocol-routing.md).
+- **Named prepared statements route.** pgpilot prepares each statement on a
+  backend connection under its own name (`pgpilot_<n>`), shares it between
+  sessions that use the same SQL and parameter types, and prepares it again on
+  whatever connection a request lands on. That covers pgx's default
   cache-statement mode and pgjdbc and psycopg 3 once a query has run five
-  times; routing those is Phase 15. Transaction pooling now multiplexes these
-  batches too. Rationale in `docs/adr/0013-extended-protocol-routing.md`.
-- A `flush` routing reason for extended-protocol batches that send Flush before
-  Sync. They go to the primary.
-- TLS between clients and pgpilot (Phase 17). A new `tls` config section takes
-  `cert_file`, `key_file`, an optional `client_ca_file` for mutual TLS,
-  `min_version` (`1.2` or `1.3`) and `mode`: `disable` (the old behavior),
-  `allow` (TLS for clients that ask, cleartext for the rest) or `require`
-  (cleartext clients get `FATAL 28000` before auth). Left out, the mode is
-  `require` with a client CA, `allow` with any other TLS setting and
-  `disable` with none; `allow` with a client CA is an error. SSLRequest gets
-  `S` and a TLS handshake, and PostgreSQL 17's `sslnegotiation=direct` works
-  too, with ALPN `postgresql`. GSSENCRequest still gets `N`. Bad cert files
-  fail at startup, and `SIGHUP` reloads the cert, key and client CA without a
-  restart. A reload that would change the TLS mode is turned down whole and
-  asks for a restart. New metrics `pgpilot_client_tls_sessions_total{version}`
-  and `pgpilot_client_tls_handshake_failures_total`. The SCRAM server now
-  also accepts the gs2 header `y,,`, which libpq sends over TLS when the
-  server only offers SCRAM-SHA-256, and still refuses an authzid. Rationale
-  in `docs/adr/0015-client-tls.md`.
-- `authentication_timeout` (default 60s, like Postgres) bounds the TLS
-  handshake, the StartupMessage and SCRAM. A client that stalls is dropped.
-  `SIGHUP` applies a new value to the next connection.
-- TLS from pgpilot to the backends (Phase 18). A new `backend_tls` section
-  covers the primary and every replica: `mode` works like libpq's `sslmode`
-  (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), plus
-  `root_cert_file`, an optional client cert (`cert_file`, `key_file`),
-  `min_version` and `server_name` to override SNI and the name `verify-full`
-  checks. `prefer` and `require` encrypt but don't check the cert, so they
-  don't stop a man in the middle; `verify-full` does. That makes RDS (which
-  forces TLS from PostgreSQL 15) and other managed Postgres reachable. The
-  answer to SSLRequest is read straight off the socket, and extra bytes after
-  `S` drop the connection (CVE-2021-23222). Files are checked at startup, and
-  `SIGHUP` swaps the settings, mode included. When they changed, connections
-  dialed under the old ones are replaced as they come free and the health
-  poller redials. `verify-ca` requires `root_cert_file`. Pooled connections,
-  health and lag polls and failover redials all go through one dialer, and a
-  test fails if anything dials Postgres around it. A backend that only offers
-  `SCRAM-SHA-256-PLUS` gets a clear error. New metrics
+  times. `pool.max_prepared_statements` (default 200) caps how many each
+  connection keeps, dropping the least recently used.
+  - Statements parsed inside a transaction, in a pinned session, or in a
+    transaction that ran `SET LOCAL` or `set_config` stay private to that
+    session.
+  - A statement the server reports gone or stale (26000, 0A000) is parsed
+    again. If a replayed statement would now return different column types
+    than the client was told, the client gets the 0A000 Postgres would send,
+    and pgjdbc retries it on its own as it does against Postgres.
+  - `DEALLOCATE` and `DISCARD ALL` work over both protocols, SQL can't touch
+    pgpilot's `pgpilot_` statements, and errors use the client's statement
+    name.
+
+  See [ADR 0014](docs/adr/0014-named-prepared-statements.md).
+- **TLS between clients and pgpilot.** A new `tls` section takes `cert_file`,
+  `key_file`, `min_version` (`1.2` or `1.3`), an optional `client_ca_file` for
+  mutual TLS, and `mode`: `disable`, `allow` (TLS for clients that ask) or
+  `require` (cleartext clients get `FATAL 28000` before auth). PostgreSQL 17's
+  `sslnegotiation=direct` works too, and the SCRAM server takes the `y,,` gs2
+  header libpq sends over TLS. `SIGHUP` reloads the cert, key and CA; a
+  reload that would change the mode is turned down and asks for a restart.
+  New metrics `pgpilot_client_tls_sessions_total{version}` and
+  `pgpilot_client_tls_handshake_failures_total`. See
+  [ADR 0015](docs/adr/0015-client-tls.md).
+- **TLS from pgpilot to the backends.** A new `backend_tls` section covers the
+  primary and every replica. `mode` works like libpq's `sslmode` (`disable`,
+  `prefer`, `require`, `verify-ca`, `verify-full`), with `root_cert_file`, an
+  optional client cert, `min_version`, and `server_name` to override SNI and
+  the name `verify-full` checks. That makes RDS (which forces TLS from
+  PostgreSQL 15) and other managed Postgres reachable. Pooled connections,
+  health polls and failover redials all go through one dialer. `SIGHUP`
+  reloads all of it, mode included, and connections dialed under the old
+  settings are replaced as they come free. New metrics
   `pgpilot_backend_connections_total{backend,tls}` and
-  `pgpilot_backend_tls_failures_total{backend}`. Rationale in
-  `docs/adr/0016-backend-tls.md`.
-
-- `backend_auth.allow_trust` (off by default) lets pgpilot into a backend
-  that uses trust auth. Without it, a backend that asks for no password is
-  refused when pgpilot has one for the user. Turning it off on reload retires
-  connections that got in on trust.
-
-- Named prepared statements are routed (Phase 15). pgpilot keeps each session's
-  statement names and prepares statements on backend connections under its
-  own names (`pgpilot_<n>`), shared between sessions that use the same SQL and
-  parameter types, and prepares one again on a connection that doesn't have
-  it. pgx's default cache-statement mode, and pgjdbc and psycopg 3 past
-  `prepareThreshold`, now get read/write routing, fencing and transaction
-  pooling instead of pinning to the primary. Statements are only shared when
-  they were parsed with no transaction open, in a session that isn't pinned;
-  anything parsed inside a transaction or a pinned session is private to that
-  session, and so is everything in a transaction that ran `SET LOCAL` or
-  `set_config`. Every client Parse is a real Parse, and the newest copy
-  replaces the old one in the shared cache. A statement the server reports
-  gone or stale (26000, 0A000) is dropped and parsed again, on every
-  connection for 0A000. A replay of a
-  statement the client saw described is checked first: if its result types
-  changed, the client gets the 0A000 Postgres would send, and pgjdbc retries
-  it on its own as it does against Postgres. `DEALLOCATE` and `DISCARD ALL`
-  work over both protocols, and SQL can't name pgpilot's own `pgpilot_`
-  statements. Errors about a statement use the client's name. Rationale in
-  `docs/adr/0014-named-prepared-statements.md`.
-- `pool.max_prepared_statements` (default 200) caps the statements pgpilot
-  keeps on each backend connection, closing the least recently used. 0 turns
-  named-statement routing off, and named statements pin the session like
-  before.
-- Cancel requests are forwarded (Phase 16). Ctrl-C in psql, pgx context
-  cancellation and JDBC `Statement.cancel` and `setQueryTimeout` used to do
+  `pgpilot_backend_tls_failures_total{backend}`. See
+  [ADR 0016](docs/adr/0016-backend-tls.md).
+- **`backend_auth.allow_trust`** (off by default) lets pgpilot into a backend
+  that uses trust auth. Turning it off on reload retires connections that got
+  in on trust.
+- **Cancel requests are forwarded.** Ctrl-C in psql, pgx context
+  cancellation, and JDBC's `Statement.cancel` and `setQueryTimeout` used to do
   nothing through pgpilot; now the query fails with `57014` as it would on
-  Postgres. Each session gets a random pid (positive, unique among live
-  sessions) and a crypto/rand secret in BackendKeyData, compared in constant
-  time. A matching CancelRequest goes to the backend the session holds right
-  then, through the backend dialer so it follows `backend_tls`: the session's
-  own backend in session mode or once pinned, the one held for the current
-  transaction or request in transaction and routing mode (it follows a read
-  that fails over), and nothing between them. Releasing a connection waits
-  for cancels still on their way to it, so a cancel never lands on the next
-  client's query, and a connection whose cancel timed out is closed instead
-  of pooled. That relies on the backend being Postgres itself, not a pooler
-  in front of it. Each session forwards one cancel at a time, and none while
-  its backend is idle, so a cancel flood can't make Postgres fork a process
-  per cancel. Forwards time out after 5 seconds and at most 64 run at once.
-  Nothing is ever sent back on a cancel connection. New metrics
-  `pgpilot_cancel_requests_total`, `pgpilot_cancel_requests_forwarded_total`,
-  `pgpilot_cancel_requests_dropped_total{reason}` (`unknown_key`,
-  `not_held`, `idle`, `already_in_flight`, `overloaded`) and
-  `pgpilot_cancel_forward_errors_total`. Rationale in
-  `docs/adr/0017-cancel-requests.md`.
-- Clients that ask for protocol 3.2 (libpq 18 with `max_protocol_version`
-  set to `3.2` or `latest`) used to get `FATAL 08P01` and couldn't connect.
-  pgpilot now answers NegotiateProtocolVersion with 3.0 and any `_pq_.`
-  options as unrecognized, like Postgres, and the session goes on at 3.0.
+  Postgres. Each session gets its own random cancel key, and a matching
+  CancelRequest goes to whichever backend is running the session's query,
+  through the backend dialer so it follows `backend_tls`.
+  - A cancel never lands on the next client's query: releasing a connection
+    waits for any cancel on its way to it. That needs real Postgres behind
+    pgpilot, not another pooler.
+  - Each session forwards one cancel at a time and none while its backend is
+    idle, forwards time out after 5 seconds, and at most 64 run at once.
+  - New metrics `pgpilot_cancel_requests_total`,
+    `pgpilot_cancel_requests_forwarded_total`,
+    `pgpilot_cancel_requests_dropped_total{reason}` and
+    `pgpilot_cancel_forward_errors_total`.
+
+  See [ADR 0017](docs/adr/0017-cancel-requests.md).
+- **Protocol 3.2 clients connect.** libpq 18 with `max_protocol_version` set
+  to `3.2` or `latest` used to get `FATAL 08P01`. pgpilot now answers
+  NegotiateProtocolVersion with 3.0, like Postgres, and the session goes on.
+- **Release binaries and a container image.** A `v*` tag builds
+  `pgpilot_<version>_<os>_<arch>.tar.gz` for linux/amd64, linux/arm64 and
+  darwin/arm64 with a `SHA256SUMS` file, attached to a draft GitHub release,
+  and pushes a multi-arch `ghcr.io/sachhg/pgpilot:<version>` and `:latest`.
+- `pgpilot -version` prints the commit and Go version. `make build` stamps them
+  in from `git describe`; a plain `go build` reports `dev`.
+- The benchmark suite covers the extended protocol (unnamed and named
+  statements) and a TLS scenario, runs every cell three times, and reports
+  medians. v0.2.0 results are in [`bench/results/`](bench/results/).
+- CI runs `make smoke` and `make itest` against the docker-compose cluster on
+  every push and pull request.
 
 ### Changed
 
-- A connection only counts as a session (in `pgpilot_sessions_opened_total`,
-  `pgpilot_sessions_active` and the "session opened" log) once its first
-  startup packet turns out not to be a CancelRequest. Cancel connections, and
-  connections that drop before a startup packet (a failed TLS handshake, a
-  TCP health check), aren't sessions. The latter are logged as "connection
-  closed before startup".
-
-- pgpilot now sends SSLRequest to every backend by default (`backend_tls`
-  `prefer`), so backends that offer TLS get it without a config change.
-  Backends with `ssl=off` answer `N` and keep working in cleartext. Set
-  `backend_tls.mode` to `disable` for the old behavior.
-- The dev cluster serves TLS: the primary makes a throwaway test CA and server
-  cert on first start, and a `pgpilot_tls` role can only connect over TLS. The
-  integration suite dials the cluster with `verify-full`. Recreate an existing
-  cluster with `make down && make up`.
-- `k8s/deployment.yaml` mounts an optional `pgpilot-backend-ca` ConfigMap at
-  `/etc/pgpilot-backend-ca` for the database's CA bundle.
-- Backends that let pgpilot in with `trust` auth (no password exchange) are
-  now refused unless `backend_auth.allow_trust` is `true`. If your
-  `pg_hba.conf` uses trust for the users pgpilot connects as, set it when you
-  upgrade or pgpilot can't reach the backend.
-- Transaction mode no longer runs `DISCARD ALL` between transactions. It runs
-  everything `DISCARD ALL` does, but deallocates only the statements that
-  aren't pgpilot's shared ones (including any SQL `PREPARE`, even one hidden
-  in a DO block), so the shared ones can be reused. If a DO block planted
-  SQL under one of pgpilot's names, the connection's cache is cleared too.
-  The reset is schema-qualified, and on a server without PL/pgSQL it falls
-  back to `DISCARD ALL`. With `pool.max_prepared_statements` at 0 it still
-  runs `DISCARD ALL`.
-- The pool's ping on a reused connection is now a count of statements made
-  with SQL `PREPARE` instead of `;`, still one round trip. A connection that
-  has any (only something hidden from pgpilot, like a DO block or a trigger,
-  leaves one) is discarded instead of handed to the next session.
-- A pinned session's relay now rewrites statement names too, so statements a
-  session prepared before it pinned keep working.
-- The Dockerfile takes `VERSION`, `COMMIT`, and `GO_VERSION` build args, builds
-  with Go 1.27 (was 1.22), and sets OCI labels so the GHCR package links back
-  to the repo.
-- `k8s/deployment.yaml` pulls `ghcr.io/sachhg/pgpilot:0.2.0` instead of a
-  locally built `pgpilot:0.1.0`.
-- `k8s/deployment.yaml` mounts an optional `pgpilot-tls` Secret at
-  `/etc/pgpilot-tls` for the client TLS cert.
+- Session-state detection runs on reads as well as writes, and also catches
+  `set_config` without a literal `true` for `is_local`, session advisory
+  locks, `CREATE TEMP TABLE ... AS`, `SELECT ... INTO TEMP` and `WITH HOLD`
+  cursors.
+- The transaction-mode reset keeps pgpilot's shared statements, and the pool's
+  check on a reused connection discards one that holds a statement pgpilot
+  didn't make (details under Upgrading).
+- The dev cluster serves TLS from a throwaway test CA, and a `pgpilot_tls`
+  role can only connect over TLS. Recreate an existing cluster with
+  `make down && make up`.
+- `k8s/deployment.yaml` pulls from GHCR and mounts an optional `pgpilot-tls`
+  Secret at `/etc/pgpilot-tls` and an optional `pgpilot-backend-ca`
+  ConfigMap at `/etc/pgpilot-backend-ca`.
+- The Dockerfile takes `VERSION`, `COMMIT` and `GO_VERSION` build args, builds
+  with Go 1.27, and sets OCI labels so the GHCR package links back to the
+  repo.
 
 ### Fixed
 
 - pgpilot only accepts AuthenticationOk from a backend once SCRAM has finished
-  and the server's signature checks out. Before, a backend (or anything in
-  the path) could skip the end of the exchange and pgpilot carried on.
-- A pool connection that's discarded while others wait now wakes a waiter to
-  open a new one, instead of leaving it to time out.
-
-- A client that connected and then went quiet before authenticating no longer
-  holds up shutdown.
-- A second SSLRequest or GSSENCRequest on one connection now gets the
-  `0A000` error Postgres sends, instead of another `N`.
+  and the server's signature checks out. Before, anything in the path could
+  skip the end of the exchange.
+- A client that connected and went quiet before authenticating no longer
+  holds a socket forever or holds up shutdown.
+- A second SSLRequest or GSSENCRequest on one connection gets the `0A000`
+  error Postgres sends, instead of another `N`.
 - COPY FROM STDIN no longer hangs a session in routing or transaction pooling
-  mode. The session pins to its backend once the backend asks for COPY data.
-- Session-state detection runs on reads as well as writes, and now also
-  catches set_config without a literal true for is_local, session advisory
-  locks, CREATE TEMP TABLE ... AS, SELECT ... INTO TEMP and WITH HOLD cursors.
-  Such a statement runs on the primary and pins the session, so a setting like
-  `app.tenant` can't reach another client through a pooled connection.
+  mode.
+- A setting like `app.tenant` set from a read can't reach another client
+  through a pooled connection any more (see the detection change above).
 - If reading the primary's WAL position fails after a write, the connection is
   discarded instead of going back to the pool mid-reply, and strict reads go
   to the primary until the position can be read again.
-- Replica healthchecks now pass only once the standby is streaming from the
-  primary, so `make up` hands back a cluster that's actually replicating.
-- The primary container maps `host.docker.internal` to the host gateway. The
-  integration tests rely on it, and plain Docker on Linux doesn't define it.
+- A pool connection that's discarded, or a slot that frees up, now wakes a
+  waiter instead of leaving it to time out.
+- Replica healthchecks only pass once the standby is streaming, so `make up`
+  hands back a cluster that's replicating. The primary container maps
+  `host.docker.internal`, which plain Docker on Linux doesn't define.
 
 ## [0.1.0] - 2026-07-31
 
@@ -324,5 +307,6 @@ manifests.
   C compiler. `google.golang.org/protobuf` is a direct dependency for the
   reflection-based parse-tree walk.
 
-[Unreleased]: https://github.com/sachhg/pgpilot/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/sachhg/pgpilot/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/sachhg/pgpilot/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sachhg/pgpilot/releases/tag/v0.1.0

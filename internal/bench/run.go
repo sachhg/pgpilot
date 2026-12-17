@@ -12,13 +12,30 @@ import (
 )
 
 // simpleProtocol makes pgx send simple Query messages rather than the extended
-// Parse/Bind/Execute. The published results were measured this way, back when
-// pgpilot only routed the simple protocol, and pgbouncer's transaction pooling
-// dislikes server-side prepared statements. pgpilot now routes unnamed
-// extended-protocol batches too (ADR 0013), but switching modes would change
-// the numbers, so the harness keeps simple protocol until the suite is rerun.
+// Parse/Bind/Execute. Setup always uses it, since it only runs DDL once.
 func simpleProtocol(cfg *pgxpool.Config) {
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+}
+
+// execModes maps the Workload.ExecMode names to pgx's modes.
+var execModes = map[string]pgx.QueryExecMode{
+	"":                     pgx.QueryExecModeSimpleProtocol,
+	ExecModeSimple:         pgx.QueryExecModeSimpleProtocol,
+	ExecModeCacheStatement: pgx.QueryExecModeCacheStatement,
+	ExecModeCacheDescribe:  pgx.QueryExecModeCacheDescribe,
+	ExecModeDescribeExec:   pgx.QueryExecModeDescribeExec,
+	ExecModeExec:           pgx.QueryExecModeExec,
+}
+
+// ExecModeFor returns the pgx exec mode for a Workload.ExecMode name. The
+// v0.1.0 results all ran in simple protocol, which is still the default, so
+// those numbers stay comparable.
+func ExecModeFor(name string) (pgx.QueryExecMode, error) {
+	m, ok := execModes[name]
+	if !ok {
+		return 0, fmt.Errorf("bench: unknown exec mode %q (want simple, cache-statement, cache-describe, describe-exec or exec)", name)
+	}
+	return m, nil
 }
 
 // tableName is the bench table; SetupSchema (re)creates it.
@@ -63,11 +80,15 @@ func Run(ctx context.Context, target, connString string, w Workload) (Result, er
 	if w.Rows < 1 {
 		return Result{}, fmt.Errorf("bench: rows must be >= 1, got %d", w.Rows)
 	}
+	mode, err := ExecModeFor(w.ExecMode)
+	if err != nil {
+		return Result{}, err
+	}
 	cfg, err := pgxpool.ParseConfig(connString)
 	if err != nil {
 		return Result{}, fmt.Errorf("bench: parse conn string: %w", err)
 	}
-	simpleProtocol(cfg)
+	cfg.ConnConfig.DefaultQueryExecMode = mode
 	conns := int32(w.Connections) //nolint:gosec // G115: validated >= 1 above and realistically small
 	cfg.MaxConns = conns
 	cfg.MinConns = conns
@@ -130,5 +151,10 @@ func Run(ctx context.Context, target, connString string, w Workload) (Result, er
 		all = append(all, o.latencies...)
 		totalErrs += o.errors
 	}
-	return Summarize(target, all, totalErrs, wall), nil
+	res := Summarize(target, all, totalErrs, wall)
+	res.ExecMode = w.ExecMode
+	if res.ExecMode == "" {
+		res.ExecMode = ExecModeSimple
+	}
+	return res, nil
 }

@@ -1,0 +1,13 @@
+{
+  "target": "pgbouncer",
+  "exec_mode": "simple",
+  "duration": 20000101417,
+  "transactions": 637469,
+  "errors": 0,
+  "tps": 31873.288375335644,
+  "mean": 501893,
+  "p50": 495250,
+  "p95": 663291,
+  "p99": 782583,
+  "fence_fallback_rate": 0
+}
