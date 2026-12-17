@@ -28,5 +28,12 @@
   "observability": {
     "metrics_addr": "127.0.0.1:9090",
     "pprof": true
+  },
+  "tls": {
+    "mode": "disable",
+    "cert_file": "",
+    "key_file": "",
+    "client_ca_file": "",
+    "min_version": "1.2"
   }
 }
