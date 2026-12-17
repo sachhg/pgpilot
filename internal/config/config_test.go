@@ -86,6 +86,26 @@ func TestLoad_TransactionMode(t *testing.T) {
 	}
 }
 
+func TestLoad_MaxPreparedStatements(t *testing.T) {
+	for _, tc := range []struct {
+		pool string
+		want int
+	}{
+		{`{}`, config.DefaultMaxPreparedStatements},
+		{`{"max_prepared_statements": 0}`, 0},
+		{`{"max_prepared_statements": 50}`, 50},
+	} {
+		path := writeConfig(t, `{"listen": "x", "primary": "y", "users": [{"name": "u", "password": "p"}], "pool": `+tc.pool+`}`)
+		c, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", tc.pool, err)
+		}
+		if got := c.Pool.PreparedStatementLimit(); got != tc.want {
+			t.Errorf("pool %s: limit = %d, want %d", tc.pool, got, tc.want)
+		}
+	}
+}
+
 func TestLoad_ReplicasAndHealth(t *testing.T) {
 	path := writeConfig(t, `{
 		"listen": "127.0.0.1:6432",
@@ -212,6 +232,7 @@ func TestLoad_Errors(t *testing.T) {
 		"duplicate user":  `{"listen":"x","primary":"y","users":[{"name":"u","password":"a"},{"name":"u","password":"b"}]}`,
 		"bad duration":    `{"listen":"x","primary":"y","users":[{"name":"u","password":"p"}],"pool":{"acquire_timeout":"nope"}}`,
 		"bad pool mode":   `{"listen":"x","primary":"y","users":[{"name":"u","password":"p"}],"pool":{"mode":"bogus"}}`,
+		"negative cap":    `{"listen":"x","primary":"y","users":[{"name":"u","password":"p"}],"pool":{"max_prepared_statements":-1}}`,
 		"unknown field":   `{"listen":"x","primary":"y","users":[{"name":"u","password":"p"}],"bogus":1}`,
 		"bad json":        `{`,
 	}

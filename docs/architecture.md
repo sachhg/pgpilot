@@ -22,7 +22,7 @@ decision has an [ADR](adr/), indexed in [`docs/adr/README.md`](adr/README.md).
 | `internal/config` | JSON configuration: listen/primary/replicas/users, pool, health, fencing, routing, observability, client and backend TLS. |
 | `internal/tlsconf` | Loads TLS material for both sides: the server cert, key and client CA the proxy serves clients with, and the backend CA, client cert and mode the dialer uses. Both pick up `SIGHUP` reloads. |
 | `internal/classify` | Read-vs-write classification from the pg_query parse tree, plus query fingerprints. |
-| `internal/detect` | Detection of features that break transaction pooling (temp tables, `LISTEN`, session GUCs, prepared statements). |
+| `internal/detect` | Detection of features that break transaction pooling (temp tables, `LISTEN`, session GUCs, SQL-level `PREPARE`). |
 | `internal/registry` | Background health poller: per-backend role, replication lag, and a circuit breaker. |
 | `internal/router` | The routing policy that picks among eligible replicas: round-robin, least-in-flight, or latency-scored. |
 | `internal/metrics` | Prometheus instrumentation and the scrape-time state collector. |
@@ -76,8 +76,11 @@ opens with the TLS handshake. Rationale:
 When replicas are configured, each simple query outside a transaction gets
 routed on its own, and so does each extended-protocol batch (everything up to a
 Sync). An explicit transaction holds one backend until it ends. A session-state
-statement or a named prepared statement or portal pins the session to one
-backend. [ADR 0013](adr/0013-extended-protocol-routing.md) has the batch rules.
+statement pins the session to one backend. Named prepared statements are
+renamed per backend connection and prepared again wherever a request lands
+without them, so they route like everything else.
+[ADR 0013](adr/0013-extended-protocol-routing.md) has the batch rules and
+[ADR 0014](adr/0014-named-prepared-statements.md) the named statements.
 
 ```mermaid
 flowchart TD
@@ -123,7 +126,10 @@ backend TLS settings for the next connection.
 [ADR 0016](adr/0016-backend-tls.md). `pool.mode` is either `session` (a client holds a backend
 for its whole session) or `transaction` (a backend goes back to the pool
 between transactions). In transaction mode, pg_query detection pins any session
-that uses a feature transaction pooling would break.
+that uses a feature transaction pooling would break. Each backend connection
+keeps the prepared statements pgpilot made on it, up to
+`pool.max_prepared_statements`, and the reset between transactions leaves them
+in place.
 [ADR 0005](adr/0005-transaction-pooling-and-feature-detection.md).
 
 A background registry polls each backend for its role and replication lag,

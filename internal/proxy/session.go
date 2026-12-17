@@ -150,7 +150,7 @@ func (s *session) serve(ctx context.Context) error {
 	// Session mode: hold the backend for the whole session.
 	clean := false
 	defer func() { s.finishBackend(user, database, be, clean) }()
-	clean = s.relayPooled(ctx, be, nil, false)
+	clean = s.relayPooled(ctx, be)
 	return nil
 }
 
@@ -233,12 +233,9 @@ func (s *session) completeStartup(be *pgproto3.Backend, conn *backend.Conn) erro
 // relayPooled relays messages between the client and the backend until the
 // client disconnects, and reports whether the backend is clean enough to reuse.
 // The client's Terminate is intercepted, not forwarded, so the backend survives
-// for the next client. pending is sent to the backend first, once replies are
-// already being relayed, so a big one can't deadlock against a backend that
-// has stopped reading until its replies are read. With swallowParse the first
-// reply is dropped if it's a ParseComplete, because it answers a Parse pgpilot
-// replayed.
-func (s *session) relayPooled(ctx context.Context, be *backend.Conn, pending []byte, swallowParse bool) (clean bool) {
+// for the next client. Session pooling uses it: the client has the backend to
+// itself, so nothing is rewritten.
+func (s *session) relayPooled(ctx context.Context, be *backend.Conn) (clean bool) {
 	backendConn := be.NetConn()
 
 	// beDone only signals that the backend relay has returned. Its error is not
@@ -247,29 +244,47 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn, pending []b
 	beDone := make(chan struct{})
 	go func() {
 		defer close(beDone)
-		// Whichever way this ends, unblock the other direction: close the client
-		// so its read fails, and put a deadline on the backend so a write stuck
-		// on a backend nobody reads any more fails too. relayClient clears the
-		// deadline, or the connection is discarded.
-		defer func() {
-			_ = backendConn.SetDeadline(time.Now())
-			_ = s.client.Close()
-		}()
-		if swallowParse {
-			if err := dropParseComplete(s.client, backendConn); err != nil {
-				return
-			}
-		}
+		defer s.unblock(backendConn)
 		_ = protocol.Relay(s.client, backendConn, s.trackBackend)
 	}()
-	return s.relayClient(ctx, backendConn, beDone, pending)
+	return s.relayClient(ctx, backendConn, beDone, nil, nil)
+}
+
+// relayRewritten is relayPooled for a routed session that pins: client
+// messages go through rw, which renames statements and replays what the
+// backend lacks, and replies go through rw's tracker. pending goes out first.
+// If beDone is nil it starts the reply relay itself; otherwise one is already
+// running (a stream that went into COPY) and closes beDone when it returns.
+func (s *session) relayRewritten(ctx context.Context, be *backend.Conn, rw *rewriter, pending []segment, beDone <-chan struct{}) (clean bool) {
+	backendConn := be.NetConn()
+	if beDone == nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer s.unblock(backendConn)
+			defer rw.tr.abort()
+			_, _ = relayResponses(s.client, backendConn, rw.tr, true)
+		}()
+		beDone = done
+	}
+	return s.relayClient(ctx, backendConn, beDone, pending, rw)
+}
+
+// unblock runs when a backend relay returns, whichever way it ended: it
+// closes the client so its read fails, and puts a deadline on the backend so
+// a write stuck on a backend nobody reads any more fails too. relayClient
+// clears the deadline, or the connection is discarded.
+func (s *session) unblock(backendConn net.Conn) {
+	_ = backendConn.SetDeadline(time.Now())
+	_ = s.client.Close()
 }
 
 // relayClient sends pending to the backend and then forwards the client to it
 // until the client terminates, while another goroutine relays the backend to
-// the client and closes beDone when it returns. It reports whether the backend
-// is clean enough to reuse.
-func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}, pending []byte) (clean bool) {
+// the client and closes beDone when it returns. With rw set, client messages
+// are rewritten on the way. It reports whether the backend is clean enough to
+// reuse.
+func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}, pending []segment, rw *rewriter) (clean bool) {
 	// On server shutdown, close the client and interrupt the backend so both
 	// relay directions unwind, including a write stuck on a backend that
 	// isn't reading. If that fires, the backend is never reused.
@@ -280,10 +295,14 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 
 	terminated, feErr := false, error(nil)
 	if len(pending) > 0 {
-		_, feErr = backendConn.Write(pending)
+		feErr = writeSegments(backendConn, pending)
 	}
 	if feErr == nil {
-		terminated, feErr = relayFrontend(backendConn, s.in)
+		if rw != nil {
+			terminated, feErr = relayFrontendRewritten(backendConn, s.in, rw)
+		} else {
+			terminated, feErr = relayFrontend(backendConn, s.in)
+		}
 	}
 
 	select {
@@ -301,36 +320,6 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 	}
 	_ = backendConn.SetDeadline(time.Time{})
 	return terminated && feErr == nil
-}
-
-// dropParseComplete relays backend messages from src to dst up to the first
-// reply, and drops that reply if it's a ParseComplete. Async messages (notices,
-// parameter changes, notifications) pass through.
-func dropParseComplete(dst io.Writer, src io.Reader) error {
-	var header [5]byte
-	for {
-		if _, err := io.ReadFull(src, header[:]); err != nil {
-			return err
-		}
-		length := binary.BigEndian.Uint32(header[1:5])
-		if length < 4 {
-			return fmt.Errorf("proxy: backend message length %d below minimum", length)
-		}
-		bodyLen := int64(length - 4)
-		if header[0] == protocol.MsgParseComplete {
-			_, err := io.CopyN(io.Discard, src, bodyLen)
-			return err
-		}
-		if _, err := dst.Write(header[:]); err != nil {
-			return err
-		}
-		if _, err := io.CopyN(dst, src, bodyLen); err != nil {
-			return err
-		}
-		if !isAsyncMessage(header[0]) {
-			return nil
-		}
-	}
 }
 
 // finishBackend returns the backend to its pool when the session ended cleanly,
@@ -351,12 +340,17 @@ func (s *session) finishBackend(user, database string, be *backend.Conn, clean b
 }
 
 // releaseBetweenTransactions returns an idle backend to its pool between
-// transactions in transaction mode, clearing session state with DISCARD ALL so
-// the next client sees a clean connection.
-func (s *session) releaseBetweenTransactions(user, database string, be *backend.Conn) {
+// transactions in transaction mode, clearing session state so the next client
+// sees a clean connection. With keepStatements it leaves pgpilot's prepared
+// statements in place for the next client; otherwise it uses DISCARD ALL.
+func (s *session) releaseBetweenTransactions(user, database string, be *backend.Conn, keepStatements bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), resetTimeout)
 	defer cancel()
-	if err := be.DiscardAll(ctx); err != nil {
+	reset := be.DiscardAll
+	if keepStatements {
+		reset = be.DiscardKeepingStatements
+	}
+	if err := reset(ctx); err != nil {
 		s.log.Debug("discarding backend that failed to reset", "error", err)
 		s.manager.Discard(user, database, be)
 		return
@@ -437,6 +431,14 @@ func head(payload []byte) []byte {
 	return payload[:min(len(payload), headBytes)]
 }
 
+// headOf is head of a request in segments: it never goes past a gate.
+func headOf(segs []segment) []byte {
+	if len(segs) == 0 {
+		return nil
+	}
+	return head(segs[0].data)
+}
+
 // dispatchRead acquires a backend for a fresh read and writes the head of the
 // request to it, failing over across eligible replicas and then the primary
 // when a backend cannot be acquired or that write fails before any response
@@ -448,18 +450,21 @@ func head(payload []byte) []byte {
 // primary) failed, in which case the caller rejects. A failure once the relay
 // has begun is not retried here (the client already holds bytes) and drops the
 // session as before.
-func (s *session) dispatchRead(ctx context.Context, user, database string, full []byte, fence uint64, fingerprint string) (held *backend.Conn, heldAddr, routedAddr, routedFP string, ok bool) {
+func (s *session) dispatchRead(ctx context.Context, user, database string, build func(*backend.Conn, bool) *rewriter, fence uint64, fingerprint string) (held *backend.Conn, heldAddr, routedAddr, routedFP string, rw *rewriter, ok bool) {
 	exclude := map[string]bool{}
 	for {
 		target, routed := s.selectReadTarget(s.registry.Snapshot(), fence, fingerprint, exclude)
 		conn, err := s.manager.AcquireAt(ctx, user, database, target)
 		if err == nil {
-			_, werr := conn.NetConn().Write(head(full))
+			// The request depends on what the connection already has, so it's
+			// rebuilt for each one tried.
+			rw = build(conn, true)
+			_, werr := conn.NetConn().Write(headOf(rw.payload))
 			if werr == nil {
 				if routed {
-					return conn, target, target, fingerprint, true
+					return conn, target, target, fingerprint, rw, true
 				}
-				return conn, target, "", "", true
+				return conn, target, "", "", rw, true
 			}
 			// The pooled connection was alive but the backend is gone; the query
 			// never reached it, so discard and try another backend.
@@ -469,7 +474,7 @@ func (s *session) dispatchRead(ctx context.Context, user, database string, full 
 		if !routed {
 			// The primary is the last resort; with it unreachable there is no
 			// healthy alternative left, so the read legitimately fails.
-			return nil, "", "", "", false
+			return nil, "", "", "", nil, false
 		}
 		// A replica failed: release the policy slot its selection took and fail
 		// over to the next eligible backend.
@@ -610,6 +615,28 @@ func (s *session) reject(code, message string) error {
 	return fmt.Errorf("proxy: rejected client: %s %s", code, message)
 }
 
+// relayFrontendRewritten is relayFrontend through a rewriter.
+func relayFrontendRewritten(dst io.Writer, src *bufio.Reader, rw *rewriter) (terminated bool, err error) {
+	for {
+		hdr, err := src.Peek(1)
+		if err != nil {
+			if errors.Is(err, io.EOF) || isClosedConnErr(err) || errors.Is(err, os.ErrDeadlineExceeded) {
+				return false, nil
+			}
+			return false, err
+		}
+		if hdr[0] == protocol.MsgTerminate {
+			return true, nil
+		}
+		if _, _, err := rw.forward(dst, src); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isClosedConnErr(err) || errors.Is(err, os.ErrDeadlineExceeded) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
+}
+
 // relayFrontend forwards frontend messages from src to dst until the client
 // sends Terminate (which is not forwarded, so the backend can be reused) or the
 // connection ends. It reports whether the client terminated cleanly.
@@ -664,102 +691,6 @@ func readMessage(r io.Reader) (msgType byte, full []byte, err error) {
 		return 0, nil, err
 	}
 	return header[0], full, nil
-}
-
-// replyInfo sums up a relayed reply.
-type replyInfo struct {
-	status protocol.TxStatus // from the last ReadyForQuery
-	// copyIn is set when the relay stopped at a CopyInResponse or
-	// CopyBothResponse.
-	copyIn bool
-	// errored is set when any ErrorResponse went by. After one, the server
-	// skips the rest of that unit up to its Sync, Parse messages included.
-	errored bool
-	parses  int // ParseComplete messages relayed (a swallowed one isn't counted)
-}
-
-// relayResponses forwards backend messages from src to dst until it has passed
-// on `replies` ReadyForQuery messages. Large bodies are streamed, not buffered.
-//
-// With swallowParse it drops the first ParseComplete, if that's the first reply
-// to arrive: it answers a Parse pgpilot replayed, which the client never sent.
-//
-// It stops early, with copyIn set, right after relaying a CopyInResponse or
-// CopyBothResponse. The backend is then waiting on client data, and only a
-// continuous relay can carry that.
-func relayResponses(dst io.Writer, src io.Reader, replies int, swallowParse bool) (info replyInfo, err error) {
-	var header [5]byte
-	for {
-		if _, err := io.ReadFull(src, header[:]); err != nil {
-			return info, err
-		}
-		length := binary.BigEndian.Uint32(header[1:5])
-		if length < 4 {
-			return info, fmt.Errorf("proxy: backend message length %d below minimum", length)
-		}
-		bodyLen := int64(length - 4)
-		msgType := header[0]
-
-		if swallowParse && !isAsyncMessage(msgType) {
-			swallowParse = false
-			if msgType == protocol.MsgParseComplete {
-				if _, err := io.CopyN(io.Discard, src, bodyLen); err != nil {
-					return info, err
-				}
-				continue
-			}
-		}
-
-		switch msgType {
-		case protocol.MsgParseComplete:
-			info.parses++
-		case protocol.MsgErrorResponse:
-			info.errored = true
-		}
-
-		if _, err := dst.Write(header[:]); err != nil {
-			return info, err
-		}
-		if msgType == protocol.MsgReadyForQuery {
-			if bodyLen < 1 {
-				return info, fmt.Errorf("proxy: empty ReadyForQuery")
-			}
-			var st [1]byte
-			if _, err := io.ReadFull(src, st[:]); err != nil {
-				return info, err
-			}
-			if _, err := dst.Write(st[:]); err != nil {
-				return info, err
-			}
-			if bodyLen > 1 {
-				if _, err := io.CopyN(dst, src, bodyLen-1); err != nil {
-					return info, err
-				}
-			}
-			info.status = protocol.TxStatus(st[0])
-			if replies--; replies <= 0 {
-				return info, nil
-			}
-			continue
-		}
-		if _, err := io.CopyN(dst, src, bodyLen); err != nil {
-			return info, err
-		}
-		if msgType == protocol.MsgCopyInResponse || msgType == protocol.MsgCopyBothResponse {
-			info.copyIn = true
-			return info, nil
-		}
-	}
-}
-
-// isAsyncMessage reports whether a backend message type can show up at any
-// point, unprompted: a notice, a parameter change, or a notification.
-func isAsyncMessage(msgType byte) bool {
-	switch msgType {
-	case 'N', 'S', 'A': // NoticeResponse, ParameterStatus, NotificationResponse
-		return true
-	}
-	return false
 }
 
 // queryString extracts the SQL text from a simple Query message (type + length +

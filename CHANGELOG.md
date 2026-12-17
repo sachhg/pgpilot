@@ -81,6 +81,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused when pgpilot has one for the user. Turning it off on reload retires
   connections that got in on trust.
 
+- Named prepared statements are routed (Phase 15). pgpilot keeps each session's
+  statement names and prepares statements on backend connections under its
+  own names (`pgpilot_<n>`), shared between sessions that use the same SQL and
+  parameter types, and prepares one again on a connection that doesn't have
+  it. pgx's default cache-statement mode, and pgjdbc and psycopg 3 past
+  `prepareThreshold`, now get read/write routing, fencing and transaction
+  pooling instead of pinning to the primary. Statements are only shared when
+  they were parsed with no transaction open, in a session that isn't pinned;
+  anything parsed inside a transaction or a pinned session is private to that
+  session, and so is everything in a transaction that ran `SET LOCAL` or
+  `set_config`. Every client Parse is a real Parse, and the newest copy
+  replaces the old one in the shared cache. A statement the server reports
+  gone or stale (26000, 0A000) is dropped and parsed again, on every
+  connection for 0A000. A replay of a
+  statement the client saw described is checked first: if its result types
+  changed, the client gets the 0A000 Postgres would send, and pgjdbc retries
+  it on its own as it does against Postgres. `DEALLOCATE` and `DISCARD ALL`
+  work over both protocols, and SQL can't name pgpilot's own `pgpilot_`
+  statements. Errors about a statement use the client's name. Rationale in
+  `docs/adr/0014-named-prepared-statements.md`.
+- `pool.max_prepared_statements` (default 200) caps the statements pgpilot
+  keeps on each backend connection, closing the least recently used. 0 turns
+  named-statement routing off, and named statements pin the session like
+  before.
+
 ### Changed
 
 - pgpilot now sends SSLRequest to every backend by default (`backend_tls`
@@ -97,7 +122,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now refused unless `backend_auth.allow_trust` is `true`. If your
   `pg_hba.conf` uses trust for the users pgpilot connects as, set it when you
   upgrade or pgpilot can't reach the backend.
-
+- Transaction mode no longer runs `DISCARD ALL` between transactions. It runs
+  everything `DISCARD ALL` does, but deallocates only the statements that
+  aren't pgpilot's shared ones (including any SQL `PREPARE`, even one hidden
+  in a DO block), so the shared ones can be reused. If a DO block planted
+  SQL under one of pgpilot's names, the connection's cache is cleared too.
+  The reset is schema-qualified, and on a server without PL/pgSQL it falls
+  back to `DISCARD ALL`. With `pool.max_prepared_statements` at 0 it still
+  runs `DISCARD ALL`.
+- The pool's ping on a reused connection is now a count of statements made
+  with SQL `PREPARE` instead of `;`, still one round trip. A connection that
+  has any (only something hidden from pgpilot, like a DO block or a trigger,
+  leaves one) is discarded instead of handed to the next session.
+- A pinned session's relay now rewrites statement names too, so statements a
+  session prepared before it pinned keep working.
 - The Dockerfile takes `VERSION`, `COMMIT`, and `GO_VERSION` build args, builds
   with Go 1.27 (was 1.22), and sets OCI labels so the GHCR package links back
   to the repo.

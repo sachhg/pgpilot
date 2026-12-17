@@ -6,9 +6,11 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -45,7 +47,15 @@ type Conn struct {
 	// setting, so Stale can retire the connection once it's turned off.
 	trusted    bool
 	allowTrust *atomic.Bool
+	stmts      Statements
+	// noDO is set once the server turned out to have no PL/pgSQL, which the
+	// statement resets need. Those fall back to DISCARD ALL from then on.
+	noDO bool
 }
+
+// Statements returns the prepared statements pgpilot has created on this
+// connection. Reset and DiscardAll clear it along with the server's copy.
+func (c *Conn) Statements() *Statements { return &c.stmts }
 
 // Close closes the underlying connection.
 func (c *Conn) Close() error { return c.raw.Close() }
@@ -175,6 +185,7 @@ func (c *Conn) authenticate(user, password, database string, allowTrust bool) er
 func (c *Conn) Reset(ctx context.Context) error {
 	fe, restore := c.frontend(ctx)
 	defer restore()
+	c.stmts.Clear()
 	if err := runSimple(fe, "ROLLBACK"); err != nil {
 		return fmt.Errorf("backend: reset rollback: %w", err)
 	}
@@ -191,19 +202,114 @@ func (c *Conn) Reset(ctx context.Context) error {
 func (c *Conn) DiscardAll(ctx context.Context) error {
 	fe, restore := c.frontend(ctx)
 	defer restore()
+	c.stmts.Clear()
 	if err := runSimple(fe, "DISCARD ALL"); err != nil {
 		return fmt.Errorf("backend: discard all: %w", err)
 	}
 	return nil
 }
 
-// Ping checks the connection is alive and at a clean ReadyForQuery state by
-// running a no-op query. It is suitable as a pool health check.
+// plantedCount counts statements made with SQL PREPARE under one of
+// pgpilot's names. Only a client working around pgpilot can make one (a DO
+// block or a function can run PREPARE where pgpilot can't see it), and if it
+// did, the connection's cache can't be trusted.
+const plantedCount = "SELECT pg_catalog.count(*) FROM pg_catalog.pg_prepared_statements " +
+	"WHERE from_sql AND pg_catalog.left(name, 8) OPERATOR(pg_catalog.=) '" + StatementPrefix + "'"
+
+// deallocateWhere deallocates every prepared statement that cond picks out of
+// pg_prepared_statements.
+func deallocateWhere(cond string) string {
+	return "DO $pgpilot$DECLARE r record; BEGIN " +
+		"FOR r IN SELECT name FROM pg_catalog.pg_prepared_statements WHERE " + cond + " " +
+		"LOOP EXECUTE pg_catalog.format('DEALLOCATE %I', r.name); END LOOP; END$pgpilot$"
+}
+
+// discardKeepingStatements is DISCARD ALL without DEALLOCATE ALL and DISCARD
+// PLANS, which are the parts that drop prepared statements and their plans.
+// In their place it deallocates every statement that isn't one of pgpilot's
+// shared ones: anything made with SQL PREPARE (from_sql), which a client can
+// hide from detection inside a DO block or a function, and any other
+// protocol-level name, which covers a session's private pgpilot_p statements.
+// It starts by counting planted statements, so the cache can be cleared if
+// there were any. As one simple query it runs in an implicit transaction
+// block, which every part of it allows (DISCARD ALL itself doesn't).
+// Everything is schema-qualified, so a search_path can't redirect it.
+var discardKeepingStatements = plantedCount + "; " +
+	"CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; " +
+	"SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES; " +
+	deallocateWhere("from_sql OR name OPERATOR(pg_catalog.!~) '^"+StatementPrefix+"[0-9]+$'")
+
+// DiscardKeepingStatements clears session state like DiscardAll but leaves the
+// shared prepared statements pgpilot created, and their plans, in place for
+// the next client. Transaction pooling uses it between transactions when it
+// routes named statements: those statements are pgpilot's, not the client's,
+// and were parsed outside any transaction on a clean connection, so they're
+// safe to share.
+func (c *Conn) DiscardKeepingStatements(ctx context.Context) error {
+	return c.resetStatements(ctx, discardKeepingStatements)
+}
+
+func (c *Conn) resetStatements(ctx context.Context, sql string) error {
+	fe, restore := c.frontend(ctx)
+	defer restore()
+	if !c.noDO {
+		row, err := runSimpleRow(fe, sql)
+		if err == nil {
+			if len(row) > 0 && row[0] != "0" {
+				c.stmts.Clear() // someone planted a statement under one of our names
+			}
+			return nil
+		}
+		if !isNoPlpgsql(err) {
+			c.stmts.Clear()
+			return fmt.Errorf("backend: reset statements: %w", err)
+		}
+		c.noDO = true
+	}
+	// No PL/pgSQL, so no way to pick statements out: drop them all.
+	c.stmts.Clear()
+	if err := runSimple(fe, "DISCARD ALL"); err != nil {
+		return fmt.Errorf("backend: discard all: %w", err)
+	}
+	return nil
+}
+
+// isNoPlpgsql reports whether err says the server has no PL/pgSQL.
+func isNoPlpgsql(err error) bool {
+	var se *ServerError
+	return errors.As(err, &se) && se.Code == "42704" && strings.Contains(se.Message, "plpgsql")
+}
+
+// pingSQL is the pool's check on a connection it's about to hand out again.
+// Besides showing the connection is alive, it counts statements made with SQL
+// PREPARE. A session that returned the connection cleanly never leaves one:
+// a visible PREPARE pins the session, and a pinned connection is reset with
+// DISCARD ALL. So one that's there was hidden from pgpilot, in a DO block, a
+// function or a trigger, and it may sit under one of pgpilot's statement
+// names, waiting for the next session to run it. Like any simple query it
+// drops the unnamed statement and keeps named ones.
+const pingSQL = "SELECT pg_catalog.count(*) FROM pg_catalog.pg_prepared_statements WHERE from_sql"
+
+// ErrHiddenStatements is Ping's error for a connection that holds statements
+// made with SQL PREPARE behind pgpilot's back. The pool discards it.
+var ErrHiddenStatements = errors.New("backend: connection holds statements made with SQL PREPARE")
+
+// Ping checks the connection is alive and at a clean ReadyForQuery state, and
+// that nothing hidden from pgpilot prepared statements on it (see pingSQL).
+// It's one round trip, and it works on a hot standby. It is the pool's health
+// check: any error discards the connection.
 func (c *Conn) Ping(ctx context.Context) error {
 	fe, restore := c.frontend(ctx)
 	defer restore()
-	if err := runSimple(fe, ";"); err != nil {
+	row, err := runSimpleRow(fe, pingSQL)
+	if err != nil {
 		return fmt.Errorf("backend: ping: %w", err)
+	}
+	if len(row) != 1 {
+		return fmt.Errorf("backend: ping: unexpected reply %q", row)
+	}
+	if row[0] != "0" {
+		return ErrHiddenStatements
 	}
 	return nil
 }
@@ -255,20 +361,41 @@ func (c *Conn) frontend(ctx context.Context) (fe *pgproto3.Frontend, restore fun
 // runSimple sends one simple query and reads until ReadyForQuery, returning an
 // error only on ErrorResponse (notices and command tags are ignored).
 func runSimple(fe *pgproto3.Frontend, sql string) error {
+	_, err := runSimpleRow(fe, sql)
+	return err
+}
+
+// ServerError is an ErrorResponse from the backend.
+type ServerError struct{ Code, Message string }
+
+func (e *ServerError) Error() string { return e.Code + " " + e.Message }
+
+// runSimpleRow runs a simple query to ReadyForQuery and returns the first row
+// any of its statements returned, and the first error.
+func runSimpleRow(fe *pgproto3.Frontend, sql string) (row []string, err error) {
 	fe.Send(&pgproto3.Query{String: sql})
 	if err := fe.Flush(); err != nil {
-		return err
+		return nil, err
 	}
 	for {
-		msg, err := fe.Receive()
-		if err != nil {
-			return err
+		msg, rerr := fe.Receive()
+		if rerr != nil {
+			return nil, rerr
 		}
 		switch m := msg.(type) {
-		case *pgproto3.ReadyForQuery:
-			return nil
+		case *pgproto3.DataRow:
+			if row == nil {
+				row = make([]string, len(m.Values))
+				for i, v := range m.Values {
+					row[i] = string(v)
+				}
+			}
 		case *pgproto3.ErrorResponse:
-			return fmt.Errorf("%s %s", m.Code, m.Message)
+			if err == nil {
+				err = &ServerError{Code: m.Code, Message: m.Message}
+			}
+		case *pgproto3.ReadyForQuery:
+			return row, err
 		}
 	}
 }

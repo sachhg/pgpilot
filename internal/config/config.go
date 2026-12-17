@@ -236,6 +236,24 @@ type Pool struct {
 	MaxWaiters     int      `json:"max_waiters"`
 	AcquireTimeout Duration `json:"acquire_timeout"`
 	IdleTimeout    Duration `json:"idle_timeout"`
+	// MaxPreparedStatements caps how many named prepared statements pgpilot
+	// keeps prepared on each backend connection when it routes them. Unset
+	// means DefaultMaxPreparedStatements. 0 turns named-statement routing off:
+	// a session that names a statement pins to the primary instead.
+	MaxPreparedStatements *int `json:"max_prepared_statements"`
+}
+
+// DefaultMaxPreparedStatements is the per-connection prepared statement cap
+// when the config doesn't set one. It's pgbouncer's default too.
+const DefaultMaxPreparedStatements = 200
+
+// PreparedStatementLimit returns the per-connection prepared statement cap,
+// applying the default when it's unset.
+func (p Pool) PreparedStatementLimit() int {
+	if p.MaxPreparedStatements == nil {
+		return DefaultMaxPreparedStatements
+	}
+	return *p.MaxPreparedStatements
 }
 
 // Duration is a time.Duration that marshals to and from a Go duration string
@@ -363,6 +381,9 @@ func (c *Config) validate() error {
 	}
 	if c.Pool.MaxSize < 1 {
 		return fmt.Errorf("config: pool.max_size must be >= 1")
+	}
+	if c.Pool.PreparedStatementLimit() < 0 {
+		return fmt.Errorf("config: pool.max_prepared_statements must be >= 0")
 	}
 	if c.Pool.Mode != ModeSession && c.Pool.Mode != ModeTransaction {
 		return fmt.Errorf("config: pool.mode must be %q or %q, got %q", ModeSession, ModeTransaction, c.Pool.Mode)

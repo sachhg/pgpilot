@@ -217,10 +217,10 @@ func startupAndAuth(conn net.Conn) error {
 	if _, err := conn.Write(startup); err != nil {
 		return err
 	}
-	if err := scramClientHandshake(conn, fakePassword); err != nil {
+	fe := pgproto3.NewFrontend(conn, conn)
+	if err := scramHandshakeOn(fe, fakePassword); err != nil {
 		return err
 	}
-	fe := pgproto3.NewFrontend(conn, conn)
 	for {
 		msg, err := fe.Receive()
 		if err != nil {

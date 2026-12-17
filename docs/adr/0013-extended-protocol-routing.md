@@ -5,7 +5,9 @@ Date: 2026-12-16
 ## Status
 
 Accepted. Replaces the "pin the extended query protocol" parts of ADRs 0005
-and 0008.
+and 0008. The named-statement fallback is superseded by
+[ADR 0014](0014-named-prepared-statements.md): named statements are routed now,
+and only pin when `pool.max_prepared_statements` is 0.
 
 ## Context
 

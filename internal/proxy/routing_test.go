@@ -213,8 +213,10 @@ func TestRouting_PipelinedBatchesComeBackInOrder(t *testing.T) {
 	}
 }
 
-func TestRouting_NamedStatementPinsToPrimary(t *testing.T) {
-	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
+func TestRouting_NamedStatementPinsWhenOff(t *testing.T) {
+	// max_prepared_statements 0 turns named-statement routing off: the old
+	// fallback pins the session to the primary.
+	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond, withStatementLimit(0))
 	c := fc.connect(t)
 
 	c.send(&pgproto3.Parse{Name: "s1", Query: "SELECT 7"}, &pgproto3.Describe{ObjectType: 'S', Name: "s1"}, &pgproto3.Sync{})
@@ -234,6 +236,14 @@ func TestRouting_NamedStatementPinsToPrimary(t *testing.T) {
 	}
 	if !routingCount(t, fc.metrics, metrics.TargetPrimary, metrics.ReasonExtended) {
 		t.Error("no primary/extended routing decision recorded")
+	}
+	// Names go to the server as the client sent them.
+	for _, names := range fc.primary.statements() {
+		for _, n := range names {
+			if n != "s1" {
+				t.Errorf("primary has statement %q, want only the client's s1", n)
+			}
+		}
 	}
 }
 
@@ -305,18 +315,27 @@ func TestRouting_FlushStreamsWithoutWaitingForSync(t *testing.T) {
 	}
 }
 
-func TestRouting_FlushWithNamedStatementPins(t *testing.T) {
+func TestRouting_FlushWithNamedStatement(t *testing.T) {
 	fc := startFakeCluster(t, config.FenceRelaxed, 10*time.Millisecond)
 	c := fc.connect(t)
 
 	c.send(&pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Flush{})
 	c.recv()
-	// A named statement shows up after the Flush, so it's on the primary now.
+	// A named statement shows up after the Flush, on the primary the stream
+	// went to. It's renamed on the way like anywhere else.
 	c.send(&pgproto3.Parse{Name: "s1", Query: "SELECT 9"}, &pgproto3.Sync{})
-	c.untilReady()
+	if r := c.untilReady(); r.err != nil || !r.has(&pgproto3.ParseComplete{}) {
+		t.Fatalf("named Parse in a stream: err=%v msgs=%T", r.err, r.msgs)
+	}
+	// The session isn't pinned, so the next read goes to a replica, which
+	// gets the statement replayed.
 	c.send(&pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{})
-	if r := c.untilReady(); r.err != nil || len(r.rows) != 1 || r.rows[0] != [2]string{"primary", "SELECT 9"} {
-		t.Errorf("named statement after Flush: err=%v rows=%q", r.err, r.rows)
+	r := c.untilReady()
+	if r.err != nil || len(r.rows) != 1 || r.rows[0][1] != "SELECT 9" || !isReplica(r.rows[0][0]) {
+		t.Errorf("named statement after Flush: err=%v rows=%q, want SELECT 9 from a replica", r.err, r.rows)
+	}
+	if r.has(&pgproto3.ParseComplete{}) {
+		t.Error("the replayed Parse's ParseComplete reached the client")
 	}
 }
 

@@ -34,9 +34,10 @@ const (
 	// ReasonPinned: a statement served by the session's already-pinned backend
 	// (an open transaction, or a session-state statement).
 	ReasonPinned = "pinned"
-	// ReasonExtended: an extended-protocol batch routing can't handle (a named
-	// prepared statement or portal, a FunctionCall, an unknown message), which
-	// pins the session to the primary.
+	// ReasonExtended: an extended-protocol batch routing can't handle (a
+	// FunctionCall, an unknown message, a message too big to buffer, or a named
+	// statement when pool.max_prepared_statements is 0), which pins the session
+	// to the primary.
 	ReasonExtended = "extended"
 	// ReasonFlush: an extended-protocol batch that hit Flush before Sync. The
 	// client wants output before the batch is complete, so routing can't see

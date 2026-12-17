@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,10 +41,25 @@ type fakePG struct {
 	// lsnFails makes pg_current_wal_lsn() fail, like a primary in trouble.
 	lsnFails atomic.Bool
 
+	// failParse makes a Parse whose SQL contains it fail, like a statement
+	// whose table was dropped since it was first prepared.
+	failParse atomic.Value // string
+	// wide is the type of the last result column of any statement whose SQL
+	// says "wide", like a table column whose type can change. A statement
+	// keeps the type it was parsed with, and is refused with 0A000 once that
+	// isn't the type any more, as Postgres refuses a cached plan whose
+	// result type changed.
+	wide atomic.Uint32
+	// hidden makes every connection report a statement made with SQL
+	// PREPARE, as if a trigger had planted one.
+	hidden atomic.Bool
+
 	mu     sync.Mutex
 	nextID int      // connection counter, for row tags
 	execs  []string // every statement run, in order
+	resets int      // statement resets run between transactions
 	conns  map[net.Conn]bool
+	state  map[string]*fakeConn // by connection id
 	wg     sync.WaitGroup
 }
 
@@ -53,7 +69,9 @@ func startFakePG(t *testing.T, name string, replica bool) *fakePG {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakePG{name: name, replica: replica, ln: ln, conns: map[net.Conn]bool{}}
+	f := &fakePG{name: name, replica: replica, ln: ln, conns: map[net.Conn]bool{}, state: map[string]*fakeConn{}}
+	f.failParse.Store("")
+	f.wide.Store(textOID)
 	f.wg.Add(1)
 	go func() {
 		defer f.wg.Done()
@@ -100,6 +118,43 @@ func (f *fakePG) ran() []string {
 	return append([]string(nil), f.execs...)
 }
 
+// statements returns the named prepared statements on each open connection,
+// by connection id.
+func (f *fakePG) statements() map[string][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string][]string{}
+	for id, fc := range f.state {
+		for name := range fc.stmts {
+			if name != "" {
+				out[id] = append(out[id], name)
+			}
+		}
+	}
+	return out
+}
+
+// parses counts the Parses this server has run for sql.
+func (f *fakePG) parses(sql string) int {
+	n := 0
+	for _, r := range f.ran() {
+		if r == "parse "+sql {
+			n++
+		}
+	}
+	return n
+}
+
+// dropStatements deletes every statement named name on every connection, the
+// way a DEALLOCATE pgpilot can't see would.
+func (f *fakePG) dropStatements(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, fc := range f.state {
+		delete(fc.stmts, name)
+	}
+}
+
 func (f *fakePG) record(sql string) {
 	f.mu.Lock()
 	f.execs = append(f.execs, sql)
@@ -113,7 +168,10 @@ type fakeConn struct {
 	be       *pgproto3.Backend
 	tx       byte
 	stmts    map[string]string
+	params   map[string]int // parameter types each statement declared
 	portals  map[string]string
+	types    map[string]uint32 // last column type of each statement, and of each portal
+	ptypes   map[string]uint32
 	skipping bool // after an error in an extended batch, until Sync
 }
 
@@ -126,7 +184,16 @@ func (f *fakePG) serve(c net.Conn) {
 	f.nextID++
 	id := fmt.Sprintf("%s#%d", f.name, f.nextID)
 	f.mu.Unlock()
-	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, portals: map[string]string{}}
+	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, params: map[string]int{}, portals: map[string]string{},
+		types: map[string]uint32{}, ptypes: map[string]uint32{}}
+	f.mu.Lock()
+	f.state[id] = fc
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.state, id)
+		f.mu.Unlock()
+	}()
 	for {
 		msg, err := be.Receive()
 		if err != nil {
@@ -196,10 +263,22 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	be := fc.be
 	switch m := msg.(type) {
 	case *pgproto3.Query:
+		fc.f.mu.Lock()
 		delete(fc.stmts, "") // a simple query drops the unnamed statement
-		if strings.TrimSpace(m.String) == ";" || m.String == "" {
+		fc.f.mu.Unlock()
+		switch {
+		case strings.TrimSpace(m.String) == ";" || m.String == "":
 			be.Send(&pgproto3.EmptyQueryResponse{})
-		} else {
+		case strings.HasSuffix(m.String, "pg_prepared_statements WHERE from_sql"):
+			// The pool's ping: how many statements SQL PREPARE made here.
+			n := "0"
+			if fc.f.hidden.Load() {
+				n = "1"
+			}
+			be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("count"), DataTypeOID: 20}}})
+			be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte(n)}})
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		default:
 			fc.run(m.String, false)
 		}
 		be.Send(&pgproto3.ReadyForQuery{TxStatus: fc.tx})
@@ -219,10 +298,43 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	if fc.skipping {
 		return true
 	}
+	if fc.tx == 'E' {
+		switch m := msg.(type) {
+		case *pgproto3.Parse, *pgproto3.Bind:
+			// Only ROLLBACK and COMMIT get through in an aborted transaction.
+			if p, ok := m.(*pgproto3.Parse); !ok || !isTxEnd(p.Query) {
+				if b, ok := m.(*pgproto3.Bind); !ok || !isTxEnd(fc.stmts[b.PreparedStatement]) {
+					fc.fail("25P02", "current transaction is aborted, commands ignored until end of transaction block", true)
+					return true
+				}
+			}
+		}
+	}
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
+		if strings.HasPrefix(m.Query, "pgpilot refuses") {
+			fc.fail("42601", `syntax error at or near "pgpilot"`, true)
+			return true
+		}
+		if _, dup := fc.stmts[m.Name]; dup && m.Name != "" {
+			fc.fail("42P05", fmt.Sprintf("prepared statement %q already exists", m.Name), true)
+			return true
+		}
+		if bad := fc.f.failParse.Load().(string); bad != "" && strings.Contains(m.Query, bad) {
+			if m.Name == "" {
+				fc.f.mu.Lock()
+				delete(fc.stmts, "")
+				fc.f.mu.Unlock()
+			}
+			fc.fail("42P01", fmt.Sprintf("relation %q does not exist", bad), true)
+			return true
+		}
 		fc.f.record("parse " + m.Query)
+		fc.f.mu.Lock()
 		fc.stmts[m.Name] = m.Query
+		fc.params[m.Name] = len(m.ParameterOIDs)
+		fc.types[m.Name] = fc.f.colType(m.Query)
+		fc.f.mu.Unlock()
 		be.Send(&pgproto3.ParseComplete{})
 	case *pgproto3.Bind:
 		sql, ok := fc.stmts[m.PreparedStatement]
@@ -230,17 +342,33 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 			fc.fail("26000", fmt.Sprintf("prepared statement %q does not exist", m.PreparedStatement), true)
 			return true
 		}
+		if want := fc.params[m.PreparedStatement]; want > 0 && want != len(m.Parameters) {
+			fc.fail("08P01", fmt.Sprintf("bind message supplies %d parameters, but prepared statement %q requires %d",
+				len(m.Parameters), m.PreparedStatement, want), true)
+			return true
+		}
+		if fc.stale(m.PreparedStatement) {
+			fc.fail("0A000", "cached plan must not change result type", true)
+			return true
+		}
 		fc.portals[m.DestinationPortal] = sql
+		fc.ptypes[m.DestinationPortal] = fc.types[m.PreparedStatement]
 		be.Send(&pgproto3.BindComplete{})
 	case *pgproto3.Describe:
+		typ := fc.ptypes[m.Name]
 		if m.ObjectType == 'S' {
 			if _, ok := fc.stmts[m.Name]; !ok {
 				fc.fail("26000", "prepared statement does not exist", true)
 				return true
 			}
 			be.Send(&pgproto3.ParameterDescription{})
+			if fc.stale(m.Name) {
+				fc.fail("0A000", "cached plan must not change result type", true)
+				return true
+			}
+			typ = fc.types[m.Name]
 		}
-		be.Send(fakeRowDescription())
+		be.Send(fakeRowDescriptionOf(typ))
 	case *pgproto3.Execute:
 		sql, ok := fc.portals[m.Portal]
 		if !ok {
@@ -250,7 +378,9 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 		fc.run(sql, true)
 	case *pgproto3.Close:
 		if m.ObjectType == 'S' {
+			fc.f.mu.Lock()
 			delete(fc.stmts, m.Name)
+			fc.f.mu.Unlock()
 		} else {
 			delete(fc.portals, m.Name)
 		}
@@ -261,12 +391,44 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	return true
 }
 
-func fakeRowDescription() *pgproto3.RowDescription {
+func isTxEnd(sql string) bool {
+	u := strings.ToUpper(strings.TrimSpace(sql))
+	return u == "ROLLBACK" || u == "COMMIT"
+}
+
+// raiseRE picks the code and message out of the DO block pgpilot sends to
+// refuse a statement.
+var sharedNameRE = regexp.MustCompile(`^pgpilot_[0-9]+$`)
+
+var raiseRE = regexp.MustCompile(`ERRCODE = '([0-9A-Z]{5})', MESSAGE = '((?:[^']|'')*)'`)
+
+func fakeRowDescription() *pgproto3.RowDescription { return fakeRowDescriptionOf(textOID) }
+
+const textOID = 25
+
+func fakeRowDescriptionOf(last uint32) *pgproto3.RowDescription {
+	if last == 0 {
+		last = textOID
+	}
 	return &pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
-		{Name: []byte("server"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
-		{Name: []byte("sql"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
-		{Name: []byte("conn"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
+		{Name: []byte("server"), DataTypeOID: textOID, DataTypeSize: -1, TypeModifier: -1},
+		{Name: []byte("sql"), DataTypeOID: textOID, DataTypeSize: -1, TypeModifier: -1},
+		{Name: []byte("conn"), DataTypeOID: last, DataTypeSize: -1, TypeModifier: -1},
 	}}
+}
+
+// colType is the type of the last result column of sql right now.
+func (f *fakePG) colType(sql string) uint32 {
+	if strings.Contains(sql, "wide") {
+		return f.wide.Load()
+	}
+	return textOID
+}
+
+// stale reports whether statement name returns another type than it did
+// when it was parsed.
+func (fc *fakeConn) stale(name string) bool {
+	return fc.types[name] != fc.f.colType(fc.stmts[name])
 }
 
 func (fc *fakeConn) fail(code, message string, extended bool) {
@@ -283,7 +445,8 @@ func (fc *fakeConn) fail(code, message string, extended bool) {
 func (fc *fakeConn) run(sql string, extended bool) {
 	f, be := fc.f, fc.be
 	upper := strings.ToUpper(strings.TrimSpace(sql))
-	if upper != "SELECT PG_CURRENT_WAL_LSN()" && upper != "DISCARD ALL" && upper != "ROLLBACK" {
+	reset := strings.HasPrefix(upper, "SELECT PG_CATALOG.COUNT(*) FROM PG_CATALOG.PG_PREPARED_STATEMENTS")
+	if upper != "SELECT PG_CURRENT_WAL_LSN()" && upper != "DISCARD ALL" && upper != "ROLLBACK" && !reset {
 		f.record(sql)
 	}
 	switch {
@@ -293,10 +456,52 @@ func (fc *fakeConn) run(sql string, extended bool) {
 	case upper == "COMMIT" || upper == "ROLLBACK":
 		fc.tx = 'I'
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte(upper)})
-	case upper == "DISCARD ALL":
+	case upper == "DISCARD ALL", upper == "DEALLOCATE ALL":
+		f.mu.Lock()
 		fc.stmts = map[string]string{}
+		f.mu.Unlock()
 		fc.portals = map[string]string{}
-		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DISCARD ALL")})
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte(upper)})
+	case reset:
+		// One of pgpilot's statement resets. The fake has no SQL PREPARE, so
+		// nothing is ever planted. The one between transactions keeps
+		// pgpilot's shared prepared statements and deallocates the rest.
+		be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("count"), DataTypeOID: 20}}})
+		be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("0")}})
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		f.mu.Lock()
+		f.resets++
+		f.mu.Unlock()
+		if !strings.Contains(upper, "CLOSE ALL;") {
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DO")})
+			return
+		}
+		fc.portals = map[string]string{}
+		f.mu.Lock()
+		for name := range fc.stmts {
+			if name != "" && !sharedNameRE.MatchString(name) {
+				delete(fc.stmts, name)
+			}
+		}
+		f.mu.Unlock()
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DISCARD SEQUENCES")})
+	case strings.HasPrefix(upper, "DEALLOCATE "):
+		name := strings.TrimSpace(sql[len("DEALLOCATE "):])
+		f.mu.Lock()
+		_, ok := fc.stmts[name]
+		delete(fc.stmts, name)
+		f.mu.Unlock()
+		if !ok {
+			fc.fail("26000", fmt.Sprintf("prepared statement %q does not exist", name), extended)
+			return
+		}
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DEALLOCATE")})
+	case strings.HasPrefix(upper, "DO $PGPILOT$"):
+		if m := raiseRE.FindStringSubmatch(sql); m != nil {
+			fc.fail(m[1], strings.ReplaceAll(m[2], "''", "'"), extended)
+			return
+		}
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DO")})
 	case upper == "SELECT PG_CURRENT_WAL_LSN()" && f.lsnFails.Load():
 		fc.fail("XX000", "could not read the WAL position", extended)
 	case upper == "SELECT PG_CURRENT_WAL_LSN()":
@@ -369,6 +574,11 @@ type fakeCluster struct {
 	metrics         *metrics.Metrics
 	registry        *registry.Registry
 	addr            string
+}
+
+// withStatementLimit sets pool.max_prepared_statements.
+func withStatementLimit(n int) func(*Config) {
+	return func(c *Config) { c.Users.Pool.MaxPreparedStatements = &n }
 }
 
 // startFakeCluster runs a routing proxy over fake backends. The registry polls
@@ -494,10 +704,11 @@ func (fc *fakeCluster) connect(t *testing.T) *fakeClient {
 	if _, err := conn.Write(startup); err != nil {
 		t.Fatal(err)
 	}
-	if err := scramClientHandshake(conn, fakePassword); err != nil {
+	fe := pgproto3.NewFrontend(conn, conn)
+	if err := scramHandshakeOn(fe, fakePassword); err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
-	c := &fakeClient{t: t, conn: conn, fe: pgproto3.NewFrontend(conn, conn)}
+	c := &fakeClient{t: t, conn: conn, fe: fe}
 	c.untilReady()
 	return c
 }
@@ -605,7 +816,7 @@ func routingCount(t *testing.T, m *metrics.Metrics, target, reason string) bool 
 
 // startFakeTxProxy runs a transaction-pooling proxy (no replicas) over one fake
 // primary, with a pool of maxSize connections.
-func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
+func startFakeTxProxy(t *testing.T, maxSize int, opts ...func(*Config)) (*fakeCluster, *fakePG) {
 	t.Helper()
 	primary := startFakePG(t, "primary", false)
 	cfg := &config.Config{
@@ -616,7 +827,11 @@ func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
 	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword}, backend.NewDialer(backend.DialerConfig{}),
 		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
-	srv, err := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})
+	pcfg := Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()}
+	for _, o := range opts {
+		o(&pcfg)
+	}
+	srv, err := New(pcfg)
 	if err != nil {
 		t.Fatal(err)
 	}
