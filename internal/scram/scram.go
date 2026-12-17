@@ -87,6 +87,10 @@ func (c *Client) HandleServerFinal(serverFinal string) error {
 	if e, ok := field(serverFinal, "e="); ok {
 		return fmt.Errorf("scram: server error: %s", e)
 	}
+	if c.serverSignature == nil {
+		// An empty v= would otherwise match the empty expected signature.
+		return errors.New("scram: server-final before server-first")
+	}
 	v, ok := field(serverFinal, "v=")
 	if !ok {
 		return errors.New("scram: malformed server-final message")

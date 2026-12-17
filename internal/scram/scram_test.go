@@ -254,3 +254,13 @@ func TestServer_ChannelBindingEchoMustBeExact(t *testing.T) {
 		}
 	}
 }
+
+// A server-final that arrives before server-first has nothing to check
+// against, and an empty signature mustn't pass for one.
+func TestClient_ServerFinalBeforeServerFirst(t *testing.T) {
+	client, _ := NewClient("pencil")
+	_ = client.FirstMessage()
+	if err := client.HandleServerFinal("v="); err == nil {
+		t.Fatal("an empty server signature passed before server-first")
+	}
+}
