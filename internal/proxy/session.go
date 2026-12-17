@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -60,6 +59,11 @@ type session struct {
 	// limit.
 	authTimeout time.Duration
 
+	// cancels checks CancelRequests and forwards them. cancel records the
+	// backend this session holds, for them to find.
+	cancels *canceler
+	cancel  *cancelSlot
+
 	// in buffers everything read from the client after startup. Routing peeks
 	// at it to find extended-protocol batches the client has already
 	// pipelined, so every post-startup read has to go through it, or buffered
@@ -94,8 +98,10 @@ func (s *session) serve(ctx context.Context) error {
 		return fmt.Errorf("startup negotiation: %w", err)
 	}
 	if pkt.isCancelRequest() {
-		// Cancel requests cannot yet be mapped to a pooled backend; ignore.
-		s.log.Debug("ignoring unsupported cancel request", "tls", s.encrypted)
+		// Checked before the require rule on purpose: pgx and older libpq
+		// send cancels in cleartext even for a TLS session. The key is what
+		// guards them.
+		s.cancels.handle(ctx, pkt, s.log.With("tls", s.encrypted))
 		return nil
 	}
 	if s.tlsMode == config.TLSRequire && !s.encrypted {
@@ -131,7 +137,13 @@ func (s *session) serve(ctx context.Context) error {
 	if err != nil {
 		return s.reject("53300", "could not acquire a backend connection")
 	}
-	if err := s.completeStartup(clientBackend, be); err != nil {
+	pid, secret, err := s.cancels.keys.add(s.cancel)
+	if err != nil {
+		s.manager.Discard(user, database, be)
+		return err
+	}
+	defer s.cancels.keys.remove(pid)
+	if err := s.completeStartup(clientBackend, be, pid, secret); err != nil {
 		s.manager.Discard(user, database, be)
 		return fmt.Errorf("complete startup: %w", err)
 	}
@@ -148,6 +160,7 @@ func (s *session) serve(ctx context.Context) error {
 	}
 
 	// Session mode: hold the backend for the whole session.
+	s.cancel.hold(s.manager.Primary(), be)
 	clean := false
 	defer func() { s.finishBackend(user, database, be, clean) }()
 	clean = s.relayPooled(ctx, be)
@@ -215,17 +228,13 @@ func (s *session) authenticateClient(be *pgproto3.Backend, password string) erro
 }
 
 // completeStartup finishes the client's startup after authentication: it replays
-// the backend's parameters, sends a synthesized BackendKeyData, and reports the
-// session ready.
-func (s *session) completeStartup(be *pgproto3.Backend, conn *backend.Conn) error {
+// the backend's parameters, sends the session's own BackendKeyData, and reports
+// the session ready.
+func (s *session) completeStartup(be *pgproto3.Backend, conn *backend.Conn, pid, secret uint32) error {
 	for name, value := range conn.Params() {
 		be.Send(&pgproto3.ParameterStatus{Name: name, Value: value})
 	}
-	pid, key, err := randomKeyData()
-	if err != nil {
-		return err
-	}
-	be.Send(&pgproto3.BackendKeyData{ProcessID: pid, SecretKey: key})
+	be.Send(&pgproto3.BackendKeyData{ProcessID: pid, SecretKey: secret})
 	be.Send(&pgproto3.ReadyForQuery{TxStatus: byte(protocol.StatusIdle)})
 	return be.Flush()
 }
@@ -323,9 +332,16 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 }
 
 // finishBackend returns the backend to its pool when the session ended cleanly,
-// resetting its state first; a reset failure or an unclean end discards it.
+// resetting its state first; a reset failure, an unclean end or a cancel that
+// might still land on it discards it.
 func (s *session) finishBackend(user, database string, be *backend.Conn, clean bool) {
 	if !clean {
+		s.cancel.forget()
+		s.manager.Discard(user, database, be)
+		return
+	}
+	if !s.cancel.letGo() {
+		s.log.Debug("discarding backend a cancel request might still reach")
 		s.manager.Discard(user, database, be)
 		return
 	}
@@ -344,6 +360,11 @@ func (s *session) finishBackend(user, database string, be *backend.Conn, clean b
 // sees a clean connection. With keepStatements it leaves pgpilot's prepared
 // statements in place for the next client; otherwise it uses DISCARD ALL.
 func (s *session) releaseBetweenTransactions(user, database string, be *backend.Conn, keepStatements bool) {
+	if !s.cancel.letGo() {
+		s.log.Debug("discarding backend a cancel request might still reach")
+		s.manager.Discard(user, database, be)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), resetTimeout)
 	defer cancel()
 	reset := be.DiscardAll
@@ -456,6 +477,9 @@ func (s *session) dispatchRead(ctx context.Context, user, database string, build
 		target, routed := s.selectReadTarget(s.registry.Snapshot(), fence, fingerprint, exclude)
 		conn, err := s.manager.AcquireAt(ctx, user, database, target)
 		if err == nil {
+			// Recorded before the request goes out, and again for each
+			// backend tried, so a cancel follows the read wherever it lands.
+			s.cancel.hold(target, conn)
 			// The request depends on what the connection already has, so it's
 			// rebuilt for each one tried.
 			rw = build(conn, true)
@@ -468,6 +492,7 @@ func (s *session) dispatchRead(ctx context.Context, user, database string, build
 			}
 			// The pooled connection was alive but the backend is gone; the query
 			// never reached it, so discard and try another backend.
+			s.cancel.forget()
 			s.manager.DiscardAt(user, database, target, conn)
 			err = werr
 		}
@@ -514,6 +539,12 @@ func (s *session) primaryLSN(ctx context.Context, conn *backend.Conn) (uint64, e
 // session ended cleanly, resetting it first; otherwise it discards it.
 func (s *session) finishBackendAt(user, database, addr string, be *backend.Conn, clean bool) {
 	if !clean {
+		s.cancel.forget()
+		s.manager.DiscardAt(user, database, addr, be)
+		return
+	}
+	if !s.cancel.letGo() {
+		s.log.Debug("discarding backend a cancel request might still reach", "backend", addr)
 		s.manager.DiscardAt(user, database, addr, be)
 		return
 	}
@@ -709,16 +740,6 @@ func parseStartupParams(pkt startupPacket) (map[string]string, error) {
 		return nil, err
 	}
 	return sm.Parameters, nil
-}
-
-// randomKeyData generates a synthesized BackendKeyData for the client. pgpilot
-// does not yet support cancellation, so these values are not mapped to a backend.
-func randomKeyData() (pid, key uint32, err error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0, 0, err
-	}
-	return binary.BigEndian.Uint32(b[0:4]), binary.BigEndian.Uint32(b[4:8]), nil
 }
 
 // isClosedConnErr reports whether err is the "use of closed network connection"

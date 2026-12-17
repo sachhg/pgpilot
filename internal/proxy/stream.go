@@ -31,7 +31,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		if err != nil {
 			return true, s.reject("53300", "could not acquire a backend connection")
 		}
-		st.held, st.heldAddr = conn, primary
+		st.hold(s, conn, primary)
 	}
 	if !st.txPooling {
 		s.recordFlushDecision(newlyHeld, class, st.heldAddr)

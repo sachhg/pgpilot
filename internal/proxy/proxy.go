@@ -50,6 +50,9 @@ type Config struct {
 	// than quietly letting cleartext clients in), "disable" ignores it, and
 	// an empty mode means "allow" when TLS is set and "disable" when it isn't.
 	TLS *tls.Config
+	// Dialer sends CancelRequests on to backends. Nil uses the Manager's,
+	// which is the same one in pgpilot itself.
+	Dialer *backend.Dialer
 }
 
 // Server is pgpilot's client-facing proxy. Construct it with New, then call
@@ -60,6 +63,7 @@ type Server struct {
 	policy  router.Policy
 	metrics *metrics.Metrics
 	tlsMode string
+	cancels *canceler
 	// authTimeout bounds startup, the TLS handshake and authentication, in
 	// nanoseconds. Each new connection reads it, so a reload can change it.
 	authTimeout atomic.Int64
@@ -94,7 +98,11 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Users != nil && cfg.Users.AuthenticationTimeout > 0 {
 		authTimeout = cfg.Users.AuthenticationTimeout.Std()
 	}
-	s := &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m, tlsMode: mode}
+	dialer := cfg.Dialer
+	if dialer == nil && cfg.Manager != nil {
+		dialer = cfg.Manager.Dialer()
+	}
+	s := &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m, tlsMode: mode, cancels: newCanceler(dialer, m)}
 	s.SetAuthTimeout(authTimeout)
 	return s, nil
 }
@@ -230,6 +238,8 @@ func (s *Server) handle(ctx context.Context, client net.Conn) {
 		tracker:     &protocol.TxTracker{},
 		tlsMode:     s.tlsMode,
 		authTimeout: time.Duration(s.authTimeout.Load()),
+		cancels:     s.cancels,
+		cancel:      newCancelSlot(),
 	}
 	if s.tlsMode != config.TLSDisable {
 		sess.tlsConfig = s.cfg.TLS
