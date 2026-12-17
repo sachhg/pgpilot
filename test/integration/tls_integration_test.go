@@ -55,7 +55,7 @@ func startTLSProxy(t *testing.T, ca *tlstest.CA, mode string, hosts ...string) (
 	t.Cleanup(mgr.Close)
 
 	m := metrics.New()
-	srv := proxy.New(proxy.Config{
+	srv, err := proxy.New(proxy.Config{
 		ListenAddr: cfg.Listen,
 		Users:      cfg,
 		Manager:    mgr,
@@ -63,6 +63,9 @@ func startTLSProxy(t *testing.T, ca *tlstest.CA, mode string, hosts ...string) (
 		TLS:        tlsSrv.Config(),
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		t.Fatalf("proxy: %v", err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatalf("proxy listen: %v", err)

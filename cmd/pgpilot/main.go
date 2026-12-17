@@ -134,7 +134,10 @@ func run(args []string) error {
 	if clientTLS != nil {
 		pcfg.TLS = clientTLS.Config()
 	}
-	srv := proxy.New(pcfg)
+	srv, err := proxy.New(pcfg)
+	if err != nil {
+		return err
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		return err

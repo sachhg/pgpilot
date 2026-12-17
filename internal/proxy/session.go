@@ -56,6 +56,9 @@ type session struct {
 	tlsMode string
 	// encrypted reports whether client is running TLS.
 	encrypted bool
+	// authTimeout bounds everything up to AuthenticationOk. Zero means no
+	// limit.
+	authTimeout time.Duration
 
 	// in buffers everything read from the client after startup. Routing peeks
 	// at it to find extended-protocol batches the client has already
@@ -79,6 +82,12 @@ func (s *session) serve(ctx context.Context) error {
 	raw := s.client
 	stopStartup := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stopStartup()
+	// Like Postgres's authentication_timeout: a client gets this long for the
+	// TLS handshake, the StartupMessage and SCRAM together. The deadline is
+	// on the TCP connection, so it covers reads and writes under TLS too.
+	if s.authTimeout > 0 {
+		_ = raw.SetDeadline(time.Now().Add(s.authTimeout))
+	}
 
 	pkt, err := s.negotiateStartup(ctx)
 	if err != nil {
@@ -116,6 +125,7 @@ func (s *session) serve(ctx context.Context) error {
 		return err
 	}
 	stopStartup()
+	_ = raw.SetDeadline(time.Time{})
 
 	be, err := s.manager.Acquire(ctx, user, database)
 	if err != nil {

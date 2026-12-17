@@ -415,7 +415,10 @@ func startFakeCluster(t *testing.T, mode string, pollEvery time.Duration, opts .
 	for _, opt := range opts {
 		opt(&pcfg)
 	}
-	srv := New(pcfg)
+	srv, err := New(pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -613,7 +616,10 @@ func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
 	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword},
 		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
-	srv := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)

@@ -120,12 +120,15 @@ func startProxy(t *testing.T, mode string, maxSize int) int {
 		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 5 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 
-	srv := proxy.New(proxy.Config{
+	srv, err := proxy.New(proxy.Config{
 		ListenAddr: cfg.Listen,
 		Users:      cfg,
 		Manager:    mgr,
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		t.Fatalf("proxy: %v", err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatalf("proxy listen: %v", err)

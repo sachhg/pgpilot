@@ -95,7 +95,9 @@ type tlsProxy struct {
 	done    chan struct{}
 }
 
-func startTLSProxy(t *testing.T, tlsCfg *tls.Config, tlsMode, poolMode string) *tlsProxy {
+// startTLSProxy runs the proxy with the given TLS config and modes. opts
+// adjust the config file settings before the proxy starts.
+func startTLSProxy(t *testing.T, tlsCfg *tls.Config, tlsMode, poolMode string, opts ...func(*config.Config)) *tlsProxy {
 	t.Helper()
 	primary := startFakePG(t, "primary", false)
 	cfg := &config.Config{
@@ -104,15 +106,21 @@ func startTLSProxy(t *testing.T, tlsCfg *tls.Config, tlsMode, poolMode string) *
 		Pool:    config.Pool{Mode: poolMode},
 		TLS:     config.TLS{Mode: tlsMode},
 	}
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword},
 		backend.PoolConfig{MaxSize: 4, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 	logs := &syncBuffer{}
 	m := metrics.New()
-	srv := New(Config{
+	srv, err := New(Config{
 		ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Metrics: m, TLS: tlsCfg,
 		Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	addr, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -681,24 +689,111 @@ func TestTLS_ShutdownDuringHandshake(t *testing.T) {
 	}
 }
 
-func TestTLS_ShutdownWithIdleTLSSession(t *testing.T) {
-	// An authenticated TLS session sitting idle unwinds on shutdown, through
-	// the same close paths a cleartext one uses.
+func TestTLS_ShutdownWithTLSClientNotReading(t *testing.T) {
+	// A TLS client floods queries and never reads a reply, so the relay ends
+	// up stuck writing to it and its socket buffers fill. Shutdown closes the
+	// client to unwind that. If closing sent close_notify first, the close
+	// itself could wait seconds on the full buffer.
 	f := newTLSFixture(t)
 	for _, mode := range []string{config.ModeSession, config.ModeTransaction} {
 		p := startTLSProxy(t, f.server(t, false, "").Config(), config.TLSRequire, mode)
-		c, err := pgxConnect(t, p.addr, "sslmode=require")
+		tc, err := sslHandshake(t, p.addr, f.clientConfig())
 		if err != nil {
-			t.Fatalf("%s: connect: %v", mode, err)
+			t.Fatal(err)
 		}
-		servedBy(t, c)
+		if err := startupAndAuth(tc); err != nil {
+			t.Fatal(err)
+		}
+		_ = tc.SetDeadline(time.Now().Add(30 * time.Second))
+		q, _ := (&pgproto3.Query{String: "SELECT 1"}).Encode(nil)
+		go func() {
+			for i := 0; i < 200000; i++ {
+				if _, err := tc.Write(q); err != nil {
+					return
+				}
+			}
+		}()
+		time.Sleep(1500 * time.Millisecond)
+		start := time.Now()
 		p.cancel()
 		select {
 		case <-p.done:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("%s: Serve didn't return with an idle TLS session", mode)
+			t.Logf("%s: Serve returned in %v", mode, time.Since(start))
+		case <-time.After(4 * time.Second):
+			t.Fatalf("%s: Serve stuck with a TLS client that stopped reading", mode)
 		}
-		closePgx(c)
+	}
+}
+
+// stallConn is a connection whose writes can be made to hang, the way a write
+// hangs on a socket whose send buffer is full because the peer stopped
+// reading. Close always works and releases a stuck write.
+type stallConn struct {
+	net.Conn
+	stall  chan struct{} // closed: writes hang
+	closed chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	writes int // writes attempted while stalled
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.stall:
+		c.mu.Lock()
+		c.writes++
+		c.mu.Unlock()
+		<-c.closed
+		return 0, net.ErrClosed
+	default:
+		return c.Conn.Write(p)
+	}
+}
+
+func (c *stallConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestTLSClientConn_CloseSkipsCloseNotify(t *testing.T) {
+	// With nothing in flight and the send buffer full, tls.Conn.Close would
+	// write close_notify and wait on it. tlsClientConn.Close must return at
+	// once without trying to write anything.
+	f := newTLSFixture(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_ = tls.Client(c, f.clientConfig()).Handshake()
+		time.Sleep(3 * time.Second)
+	}()
+	raw, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := &stallConn{Conn: raw, stall: make(chan struct{}), closed: make(chan struct{})}
+	tc := tls.Server(sc, f.server(t, false, "").Config())
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	close(sc.stall)
+
+	start := time.Now()
+	_ = tlsClientConn{tc}.Close()
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("Close took %v", d)
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.writes != 0 {
+		t.Fatalf("Close tried %d writes, want none (no close_notify)", sc.writes)
 	}
 }
 

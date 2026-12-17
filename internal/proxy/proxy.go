@@ -45,9 +45,10 @@ type Config struct {
 	// Logger receives structured logs. Nil selects slog.Default.
 	Logger *slog.Logger
 	// TLS is the server config for client TLS, typically from
-	// tlsconf.Server.Config so it picks up reloads. Nil turns TLS off: every
-	// SSLRequest gets N. When set, Users.TLS.Mode chooses between allow (the
-	// default) and require, and "disable" turns it off again.
+	// tlsconf.Server.Config so it picks up reloads. Users.TLS.Mode picks the
+	// mode: "allow" or "require" need TLS set (New fails without it, rather
+	// than quietly letting cleartext clients in), "disable" ignores it, and
+	// an empty mode means "allow" when TLS is set and "disable" when it isn't.
 	TLS *tls.Config
 }
 
@@ -59,6 +60,8 @@ type Server struct {
 	policy  router.Policy
 	metrics *metrics.Metrics
 	tlsMode string
+	// authTimeout bounds startup, the TLS handshake and authentication.
+	authTimeout time.Duration
 
 	sessions atomic.Uint64
 	wg       sync.WaitGroup
@@ -67,8 +70,13 @@ type Server struct {
 	listener net.Listener
 }
 
-// New builds a Server from cfg.
-func New(cfg Config) *Server {
+// defaultAuthTimeout matches Postgres's authentication_timeout default. It
+// applies when the config doesn't set one.
+const defaultAuthTimeout = 60 * time.Second
+
+// New builds a Server from cfg. It fails if the config asks for TLS but no TLS
+// config was supplied.
+func New(cfg Config) (*Server, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -77,19 +85,42 @@ func New(cfg Config) *Server {
 	if m == nil {
 		m = metrics.New()
 	}
-	return &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m, tlsMode: resolveTLSMode(cfg)}
+	mode, err := resolveTLSMode(cfg)
+	if err != nil {
+		return nil, err
+	}
+	authTimeout := defaultAuthTimeout
+	if cfg.Users != nil && cfg.Users.AuthenticationTimeout > 0 {
+		authTimeout = cfg.Users.AuthenticationTimeout.Std()
+	}
+	return &Server{
+		cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m,
+		tlsMode: mode, authTimeout: authTimeout,
+	}, nil
 }
 
 // resolveTLSMode works out the TLS mode from the injected TLS config and the
 // mode in the config file.
-func resolveTLSMode(cfg Config) string {
-	switch {
-	case cfg.TLS == nil:
-		return config.TLSDisable
-	case cfg.Users == nil || cfg.Users.TLS.Mode == "":
-		return config.TLSAllow
+func resolveTLSMode(cfg Config) (string, error) {
+	mode := ""
+	if cfg.Users != nil {
+		mode = cfg.Users.TLS.Mode
+	}
+	switch mode {
+	case "":
+		if cfg.TLS == nil {
+			return config.TLSDisable, nil
+		}
+		return config.TLSAllow, nil
+	case config.TLSDisable:
+		return config.TLSDisable, nil
+	case config.TLSAllow, config.TLSRequire:
+		if cfg.TLS == nil {
+			return "", fmt.Errorf("proxy: tls.mode is %q but no TLS config was given", mode)
+		}
+		return mode, nil
 	default:
-		return cfg.Users.TLS.Mode
+		return "", fmt.Errorf("proxy: unknown tls.mode %q", mode)
 	}
 }
 
@@ -180,15 +211,16 @@ func (s *Server) handle(ctx context.Context, client net.Conn) {
 	defer s.metrics.SessionClosed()
 
 	sess := &session{
-		client:   client,
-		cfg:      s.cfg.Users,
-		manager:  s.cfg.Manager,
-		registry: s.cfg.Registry,
-		policy:   s.policy,
-		metrics:  s.metrics,
-		log:      log,
-		tracker:  &protocol.TxTracker{},
-		tlsMode:  s.tlsMode,
+		client:      client,
+		cfg:         s.cfg.Users,
+		manager:     s.cfg.Manager,
+		registry:    s.cfg.Registry,
+		policy:      s.policy,
+		metrics:     s.metrics,
+		log:         log,
+		tracker:     &protocol.TxTracker{},
+		tlsMode:     s.tlsMode,
+		authTimeout: s.authTimeout,
 	}
 	if s.tlsMode != config.TLSDisable {
 		sess.tlsConfig = s.cfg.TLS
