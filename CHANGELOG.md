@@ -66,14 +66,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forces TLS from PostgreSQL 15) and other managed Postgres reachable. The
   answer to SSLRequest is read straight off the socket, and extra bytes after
   `S` drop the connection (CVE-2021-23222). Files are checked at startup, and
-  `SIGHUP` swaps the settings, mode included, for new backend connections;
-  pooled ones keep theirs until they close. Pooled connections, health and
-  lag polls and failover redials all go through one dialer, and a test fails
-  if anything dials Postgres around it. A backend that only offers
+  `SIGHUP` swaps the settings, mode included. When they changed, connections
+  dialed under the old ones are replaced as they come free and the health
+  poller redials. `verify-ca` requires `root_cert_file`. Pooled connections,
+  health and lag polls and failover redials all go through one dialer, and a
+  test fails if anything dials Postgres around it. A backend that only offers
   `SCRAM-SHA-256-PLUS` gets a clear error. New metrics
   `pgpilot_backend_connections_total{backend,tls}` and
   `pgpilot_backend_tls_failures_total{backend}`. Rationale in
   `docs/adr/0016-backend-tls.md`.
+
+- `backend_auth.allow_trust` (off by default) lets pgpilot into a backend
+  that uses trust auth. Without it, a backend that asks for no password is
+  refused when pgpilot has one for the user.
 
 ### Changed
 
@@ -97,6 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/etc/pgpilot-tls` for the client TLS cert.
 
 ### Fixed
+
+- pgpilot only accepts AuthenticationOk from a backend once SCRAM has finished
+  and the server's signature checks out. Before, a backend (or anything in
+  the path) could skip the end of the exchange and pgpilot carried on.
+- A pool connection that's discarded while others wait now wakes a waiter to
+  open a new one, instead of leaving it to time out.
 
 - A client that connected and then went quiet before authenticating no longer
   holds up shutdown.

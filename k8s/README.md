@@ -97,8 +97,8 @@ database wants a client cert too, mount a TLS Secret the same way and set
 `backend_tls.cert_file` and `key_file`.
 
 `SIGHUP` reloads the bundle (and the client cert) for new backend
-connections, the same way as the client cert above. Connections already in
-the pool keep their session until they're closed.
+connections, the same way as the client cert above. Pooled connections
+dialed under the old settings are replaced as they come free.
 
 ## Apply
 

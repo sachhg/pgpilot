@@ -44,5 +44,8 @@
     "key_file": "",
     "min_version": "1.2",
     "server_name": ""
+  },
+  "backend_auth": {
+    "allow_trust": false
   }
 }

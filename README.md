@@ -121,7 +121,7 @@ make test    # run tests with the race detector
 make lint    # run golangci-lint
 make up      # bring up the local primary + replica cluster
 make smoke   # assert the cluster replicates (run after `make up`)
-make itest   # assert psql through pgpilot matches psql direct, and fencing holds
+make itest   # package integration tests, then psql through pgpilot vs. direct, fencing, TLS
 make down    # tear the cluster down
 ```
 
@@ -253,9 +253,12 @@ section that covers all of them:
   but they don't check who's on the other end, so anyone on the path can
   present their own cert, and under `prefer` they can just refuse TLS. Use
   `verify-full` for anything that leaves a network you trust.
-- `root_cert_file` is the CA bundle. `verify-ca` and `verify-full` use the
-  system pool without it, which won't have private CAs or RDS's. Setting it
-  with `prefer` or `require` is an error, since they'd ignore it.
+- `root_cert_file` is the CA bundle. `verify-ca` requires it: it checks no
+  host name, so against the system pool any publicly trusted cert for any
+  domain would pass (PostgreSQL 16 has the same rule for
+  `sslrootcert=system`). `verify-full` uses the system pool without it, which
+  won't have private CAs or RDS's. Setting it with `prefer` or `require` is an
+  error, since they'd ignore it.
 - `cert_file` and `key_file` are an optional client cert, for `cert` auth or
   `clientcert=verify-ca` in `pg_hba.conf`. SCRAM still runs on top.
 - `min_version` is `1.2` (default) or `1.3`.
@@ -266,9 +269,18 @@ section that covers all of them:
 
 The files are loaded at startup, so a missing file or a key that doesn't match
 its cert stops pgpilot from starting. `SIGHUP` reloads all of it, `mode`
-included, for the next backend connection. Connections already in the pool
-(and the health poller's) keep their session until they're closed, so restart
-if you tighten the mode and need every connection moved over at once.
+included. When `backend_tls` changed (a rewritten CA file counts), connections
+dialed under the old settings are replaced as they come free: idle ones right
+away, ones in use when the session hands them back (at the end of the
+transaction in transaction pooling, at the end of the session in session
+pooling or when the session is pinned). The health poller dials again before
+its next poll. Restart if every connection has to move over at once.
+
+pgpilot also makes the backend prove it knows the password: it only accepts
+AuthenticationOk once the server's SCRAM signature checks out. A backend that
+lets pgpilot in without asking for a password (trust auth) is refused, since
+that's what an impostor in the path would do. If your backends really use
+trust, set `"backend_auth": {"allow_trust": true}`.
 
 pgpilot reads the server's one-byte answer to SSLRequest straight off the
 socket and drops the connection if anything else arrived with it, the fix
@@ -298,8 +310,8 @@ curl -o /etc/pgpilot/rds-global-bundle.pem https://truststore.pki.rds.amazonaws.
 ```
 
 Read replicas have their own endpoints, and the bundle covers them too. The
-RDS CAs aren't in the system pool, so `verify-ca` or `verify-full` without
-`root_cert_file` fails with "unknown authority".
+RDS CAs aren't in the system pool, so `verify-full` without `root_cert_file`
+fails with "unknown authority".
 
 ### Routing and LSN fencing
 

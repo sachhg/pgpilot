@@ -91,9 +91,14 @@ way, and retrying in cleartext would hide that and make a downgrade easier.
 **Settings are checked and loaded once, at config load**, the same way the
 client side does it:
 
-- `root_cert_file` is a PEM bundle. With `verify-ca` or `verify-full` and no
-  file, the system pool is used (the container image has one, but it doesn't
-  include private or cloud-specific CAs like RDS's).
+- `root_cert_file` is a PEM bundle. `verify-ca` requires it. `verify-full`
+  without it uses the system pool (the container image has one, but it
+  doesn't include private or cloud-specific CAs like RDS's). `verify-ca` checks
+  no host name, so against the system pool it would take any publicly trusted
+  cert for any domain: anyone who can get a Let's Encrypt cert for a domain
+  they own could pose as the database. PostgreSQL 16 refuses
+  `sslrootcert=system` below `verify-full` for the same reason, and so do we,
+  at config load.
 - `root_cert_file` with `prefer` or `require` is an error, because it would do
   nothing. libpq quietly turns `require` into `verify-ca` when it finds a root
   cert, which surprises people; we say so and point at `verify-ca` instead.
@@ -165,30 +170,50 @@ binary that opens a network connection:
 
 Two tests hold this in place. One walks the import graph from `cmd/pgpilot`
 and fails if any file other than `internal/backend/dial.go` uses `net.Dial`,
-`net.Dialer`, `tls.Dial`, `tls.Client`, or imports pgx's connection packages,
-`database/sql` or `lib/pq`. The other wires the manager and health poller
-exactly as `main` does against fake backends that refuse a cleartext startup
-packet, and checks every connection they saw was TLS. Pointing the health
-poller at a plain dialer makes it fail.
+`net.Dialer`, `tls.Dial` or `tls.Client`, dot-imports `net` or `crypto/tls`
+(which would hide those names from the check), or imports `database/sql`,
+`lib/pq` or any `github.com/jackc/pg*` package other than `pgproto3`, the one
+the binary uses to build and parse messages. It reads every non-test file,
+including cgo files and ones this platform's build tags leave out, and
+follows the imports those files add too. The other test wires the manager and
+health poller exactly as `main` does against fake backends that refuse a
+cleartext startup packet, and checks every connection they saw was TLS.
+Pointing the health poller at a plain dialer makes it fail.
 
 **Reload.** `config.Load` builds an immutable `tlsconf.ClientConfig` from the
 files. The Dialer reads the current one from an atomic pointer on every dial,
 and SIGHUP swaps it before the replica set moves, so a new replica is dialed
 with the new settings. A rotated root CA, a new client cert or a new
 `min_version` applies to the next backend connection. That includes a change
-of `mode`, unlike the client side, where a mode change needs a restart. The
-client-side problem was pairing new settings with an old mode (a client CA
-in service while cleartext clients still get in). Here each backend
-connection is dialed wholly under one snapshot, so no connection ever runs
-half old and half new.
+of `mode`, unlike the client side, where a mode change needs a restart.
 
-What a reload doesn't do is touch connections already open. Pooled
-connections and the health poller's connection keep the session they
-negotiated until they're closed: idle ones after `pool.idle_timeout`, busy
-ones when they hit an error or get discarded, the poller's when a poll fails.
-On a busy pool that can take a while. If you tighten the mode (say `prefer`
-to `verify-full`) and need every connection on the new rules right away,
-restart pgpilot. The reload logs the mode change.
+New connections alone aren't enough, though. Say pgpilot ran `prefer`,
+someone in the path answered `N`, and the pool filled with cleartext
+connections. Switching to `verify-full` has to get rid of those, or they stay
+in service for as long as they're busy. So connections remember which
+settings they were dialed under:
+
+- `tlsconf.Client` keeps a generation number next to the settings. A reload
+  whose settings differ from the running ones (mode, server name, min
+  version, or the contents of the CA bundle or client cert, so a file
+  rewritten in place counts) bumps it. A reload that leaves `backend_tls`
+  alone, say to move replicas, doesn't, and the pool stays as it is.
+- Every backend connection records the generation it was dialed under, and
+  `Conn.Stale` says whether that's still current.
+- The pool turns away a stale connection when it would hand it out (an idle
+  one, or one passed straight to a waiter) and closes it when it's handed
+  back, so a fresh one is dialed under the new settings. A pool slot freed
+  that way now wakes a waiting acquirer, instead of leaving it to time out.
+- The health and lag poller checks its connection before each poll and
+  dials again if it's stale.
+
+A connection a session is using isn't cut off mid-transaction. It's retired
+when the session hands it back: at the end of the transaction under
+transaction pooling, and when the session ends for session pooling or a
+session pinned to its backend. Until then that one session keeps running on
+the old connection. That's the window: as long as the longest session on an
+old connection. To close it at once, restart pgpilot. The reload logs when
+`backend_tls` changed.
 
 **Deadlines and close.** The relays unblock each other by setting deadlines
 on the backend connection, and sometimes reuse it after a read deadline fired.
@@ -217,6 +242,24 @@ connections that failed negotiation: TLS refused when the mode needs it, a bad
 answer to SSLRequest, extra bytes after `S`, or a failed handshake or cert
 check. The debug log has the version, cipher, mode and server name for every
 TLS backend connection.
+
+**The backend has to prove it knows the password.** Under `prefer` and
+`require` nothing checks who's on the other end, so whoever is in the path
+could answer the startup packet with AuthenticationOk and pose as the
+database. SCRAM stops that, but only if the client insists on finishing it:
+the server's last message (SASLFinal) carries a signature only someone with
+the password's verifier can produce. So pgpilot only accepts AuthenticationOk
+after it has checked that signature, and refuses SASL messages out of order.
+The SCRAM client also refuses a SASLFinal that arrives before the server's
+first message, since an empty signature would otherwise match.
+
+A server that asks for no password at all (trust in `pg_hba.conf`) is
+refused too when pgpilot has a password for the user, because that's exactly
+what an impostor would do. Backends that really use trust need
+`"backend_auth": {"allow_trust": true}`. It's off by default and SIGHUP
+applies a change to the next connection. A user with an empty password
+skips the check too, since there's nothing to check with, but pgpilot checks
+clients against that same password, so that's no real option.
 
 **SCRAM channel binding isn't done yet.** pgpilot authenticates to backends
 with plain `SCRAM-SHA-256` and sends the gs2 header `n,,`, which Postgres
@@ -266,6 +309,10 @@ roles, and another checks that `pgpilot_tls` can't get in with
   tests of anything that dials.
 - Phase 16 sends CancelRequest through `Dialer.Connect`, and the dial-path
   test fails if it doesn't.
+- A backend that skips SCRAM, or cuts it short with AuthenticationOk, is
+  refused. Trust-auth backends need `backend_auth.allow_trust`.
+- A reload that changes `backend_tls` turns the pool over as connections come
+  free, and the health poller redials.
 
 ### Alternatives we turned down
 
@@ -282,5 +329,13 @@ roles, and another checks that `pgpilot_tls` can't get in with
   mode too, and is simpler.
 - **libpq's cleartext retry after a failed handshake under `prefer`.**
   Hides real problems and makes a downgrade easier.
+- **A maximum connection lifetime to age out old connections after a
+  reload.** Simpler to build, but it either has to be short (churning
+  connections all the time) or leaves old ones in service for that long.
+  Tagging connections with a generation retires exactly the ones that
+  changed, as soon as they come free.
+- **Closing every old connection at once on reload.** Kills transactions in
+  flight for a config change. Retiring on release keeps them, at the cost of
+  the window described above.
 - **Treating `require` plus `root_cert_file` as `verify-ca`, like libpq.**
   Too surprising. The config now says what it does.
