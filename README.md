@@ -158,10 +158,56 @@ psql "host=localhost port=6432 dbname=pgpilot user=pgpilot sslmode=prefer"
 ```
 
 pgpilot verifies the client with SCRAM-SHA-256, then pools SCRAM-authenticated
-connections to the backends, keyed by `(user, database)`. TLS is refused for now,
-so clients must permit a cleartext connection (`sslmode=prefer` falls back
-automatically). See
+connections to the backends, keyed by `(user, database)`. See
 [`docs/adr/0004-auth-termination-and-pooling.md`](docs/adr/0004-auth-termination-and-pooling.md).
+
+### TLS
+
+pgpilot can run TLS with clients. Give it a certificate and key in a `tls`
+section:
+
+```json
+"tls": {
+  "mode": "require",
+  "cert_file": "/etc/pgpilot/tls/server.crt",
+  "key_file": "/etc/pgpilot/tls/server.key",
+  "client_ca_file": "/etc/pgpilot/tls/client-ca.crt",
+  "min_version": "1.2"
+}
+```
+
+- `mode` is `disable` (every SSLRequest gets `N`, like before), `allow` (TLS
+  for clients that ask, cleartext for the rest) or `require` (a cleartext
+  client gets `FATAL 28000` before auth). It defaults to `allow` when
+  `cert_file` is set and `disable` otherwise.
+- `client_ca_file` is optional. When set, a client that negotiates TLS has to
+  present a cert signed by one of those CAs (mutual TLS). SCRAM still runs on
+  top. With `allow`, cleartext clients skip this, so pair it with `require`.
+- `min_version` is `1.2` (default) or `1.3`.
+- The cert, key and CA are loaded at startup, so a missing file or a key that
+  doesn't match the cert stops pgpilot from starting. `SIGHUP` reloads them,
+  so a rotated cert applies to the next connection without a restart. Changing
+  `mode` needs a restart.
+
+On the client side, the usual libpq `sslmode` values work:
+
+- `prefer` (libpq's default) and `require` encrypt but don't check the cert.
+- `verify-ca` checks the cert against `sslrootcert`.
+- `verify-full` also checks that the cert names the host you connect to, so
+  put that name (DNS name or IP) in the cert's subject alternative names.
+- `disable` only works against `allow` or `disable`.
+
+```sh
+psql "host=pgpilot.internal port=6432 dbname=pgpilot user=pgpilot sslmode=verify-full sslrootcert=ca.crt"
+```
+
+PostgreSQL 17's `sslnegotiation=direct` works too, as long as the client
+sends the `postgresql` ALPN protocol (libpq 17 does). GSS encryption isn't
+supported: GSSENCRequest gets `N`, and libpq falls back to TLS or cleartext on
+its own. Cancel requests are still accepted in cleartext under `require`,
+because pgx and libpq before 17 send them that way. pgpilot talks to the
+backends in cleartext for now. Design in
+[`docs/adr/0015-client-tls.md`](docs/adr/0015-client-tls.md).
 
 ### Routing and LSN fencing
 
@@ -222,8 +268,9 @@ Set `observability.metrics_addr` to serve Prometheus metrics at `/metrics` (and,
 with `"pprof": true`, the `net/http/pprof` handlers) on a dedicated HTTP server.
 The exported metrics cover:
 
-- client sessions (opened, closed, active) and pool saturation (idle/in-use
-  connections and waiters per backend);
+- client sessions (opened, closed, active), TLS sessions by version and failed
+  TLS handshakes, and pool saturation (idle/in-use connections and waiters per
+  backend);
 - routing decisions by `target` and `reason`, fence fallbacks, and read
   failovers;
 - query latency as a histogram per target (so p50/p95/p99 come from
@@ -258,7 +305,7 @@ Design in
 A background poller (`internal/registry`) tracks each backend's role and
 replication lag (bytes and seconds) and trips a per-backend circuit breaker with
 exponential backoff when a backend stops responding. `SIGHUP` reloads the replica
-set without a restart. See
+set (and the TLS cert) without a restart. See
 [`docs/adr/0007-replica-registry-and-health.md`](docs/adr/0007-replica-registry-and-health.md).
 
 ### Pool modes
