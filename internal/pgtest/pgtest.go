@@ -2,7 +2,7 @@
 // backend connections. It answers SSLRequest however it's told to, runs TLS
 // after S, authenticates with SCRAM-SHA-256 and answers every simple query
 // with one canned row. It records how each connection came in, so a test can
-// check that it was encrypted.
+// check that it was encrypted, and every CancelRequest it gets.
 package pgtest
 
 import (
@@ -22,9 +22,24 @@ import (
 )
 
 const (
-	sslRequestCode = 80877103
-	scramMechanism = "SCRAM-SHA-256"
+	sslRequestCode    = 80877103
+	cancelRequestCode = 80877102
+	scramMechanism    = "SCRAM-SHA-256"
 )
+
+// Every connection gets this pid and secret key in BackendKeyData.
+const (
+	PID       = 1
+	SecretKey = 2
+)
+
+// Cancel describes one CancelRequest the server got.
+type Cancel struct {
+	// TLS is set when it came over TLS.
+	TLS bool
+	// PID and Key are what it carried.
+	PID, Key uint32
+}
 
 // Options configures a Server.
 type Options struct {
@@ -74,9 +89,11 @@ type Server struct {
 	opts Options
 	wg   sync.WaitGroup
 
-	mu    sync.Mutex
-	conns []*Conn
-	open  []net.Conn
+	mu      sync.Mutex
+	conns   []*Conn
+	cancels []Cancel
+	queries []string
+	open    []net.Conn
 }
 
 // Start runs a Server until the test ends.
@@ -125,6 +142,20 @@ func (s *Server) Conns() []Conn {
 	return out
 }
 
+// Cancels returns the CancelRequests the server has got so far.
+func (s *Server) Cancels() []Cancel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Cancel(nil), s.cancels...)
+}
+
+// Queries returns the simple queries the server has got so far.
+func (s *Server) Queries() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.queries...)
+}
+
 // Close stops the server and drops every connection.
 func (s *Server) Close() {
 	_ = s.ln.Close()
@@ -165,6 +196,14 @@ func (s *Server) serve(raw net.Conn) error {
 		code, body, err := readStartup(conn)
 		if err != nil {
 			return err
+		}
+		if code == cancelRequestCode && len(body) == 8 {
+			// Like Postgres: take it, answer nothing and hang up.
+			s.mu.Lock()
+			s.cancels = append(s.cancels, Cancel{TLS: info.TLS,
+				PID: binary.BigEndian.Uint32(body[0:4]), Key: binary.BigEndian.Uint32(body[4:8])})
+			s.mu.Unlock()
+			return nil
 		}
 		if code != sslRequestCode {
 			return s.session(conn, info, body)
@@ -249,6 +288,13 @@ func (s *Server) session(conn net.Conn, info *Conn, params []byte) error {
 		}
 		switch m := msg.(type) {
 		case *pgproto3.Query:
+			s.mu.Lock()
+			s.queries = append(s.queries, m.String)
+			s.mu.Unlock()
+			if strings.Contains(m.String, "pg_sleep") {
+				// Long enough for a test to cancel it. Cancels don't stop it.
+				time.Sleep(300 * time.Millisecond)
+			}
 			switch {
 			case strings.TrimSpace(m.String) == ";":
 				be.Send(&pgproto3.EmptyQueryResponse{})
@@ -333,7 +379,7 @@ func (s *Server) scram(be *pgproto3.Backend, info *Conn) error {
 	be.Send(&pgproto3.ParameterStatus{Name: "server_version", Value: "16.0"})
 	be.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
 	be.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
-	be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: 2})
+	be.Send(&pgproto3.BackendKeyData{ProcessID: PID, SecretKey: SecretKey})
 	be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 	return be.Flush()
 }

@@ -65,17 +65,29 @@ func (st *routeState) readFence() uint64 {
 	return st.fence
 }
 
+// hold makes conn, at addr, the session's backend, and records it for
+// cancel requests.
+func (st *routeState) hold(s *session, conn *backend.Conn, addr string) {
+	st.held, st.heldAddr = conn, addr
+	s.cancel.hold(addr, conn)
+}
+
 // release returns the held backend to its pool between transactions. A
 // connection released here never ran a session-state statement (those pin), so
-// it needs no reset.
+// it needs no reset. One a cancel request might still reach is closed instead.
 func (st *routeState) release(s *session) {
 	st.stmts.left(st.held) // before another session can acquire it
-	s.manager.ReleaseAt(st.user, st.database, st.heldAddr, st.held)
+	if s.cancel.letGo() {
+		s.manager.ReleaseAt(st.user, st.database, st.heldAddr, st.held)
+	} else {
+		s.manager.DiscardAt(st.user, st.database, st.heldAddr, st.held)
+	}
 	st.drop()
 }
 
 // discard closes the held backend after a failure.
 func (st *routeState) discard(s *session) {
+	s.cancel.forget()
 	s.manager.DiscardAt(st.user, st.database, st.heldAddr, st.held)
 	st.drop()
 }
@@ -138,7 +150,8 @@ func (s *session) newRouteState(user, database string) *routeState {
 // don't pin.
 func (s *session) serveTransaction(ctx context.Context, user, database string, initial *backend.Conn) error {
 	st := s.newRouteState(user, database)
-	st.txPooling, st.held, st.heldAddr = true, initial, s.cfg.Primary
+	st.txPooling = true
+	st.hold(s, initial, s.cfg.Primary)
 	return s.serveRoutes(ctx, st)
 }
 
@@ -312,7 +325,7 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 		if err != nil {
 			return s.reject("53300", "could not acquire a backend connection")
 		}
-		st.held, st.heldAddr = conn, s.cfg.Primary
+		st.hold(s, conn, s.cfg.Primary)
 	}
 	if !st.txPooling {
 		s.metrics.RoutingDecision(targetLabel(st.heldAddr, s.cfg.Primary), metrics.ReasonExtended)
@@ -336,6 +349,9 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 // names are still rewritten, since the session's statements live under
 // pgpilot's names on the backend.
 func (s *session) pin(ctx context.Context, st *routeState, rw *rewriter, pending []segment) {
+	// The continuous relay doesn't track when the backend is idle, so every
+	// cancel goes through from here on, one at a time.
+	s.cancel.busy()
 	// From here messages go out as they arrive, and nothing is shared: the
 	// session pinned because it changed its connection's state.
 	rw.hoist, rw.shared, rw.noShared, rw.used = false, false, true, nil
@@ -385,7 +401,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 			if err != nil {
 				return true, s.reject("53300", "could not acquire a backend connection")
 			}
-			st.held, st.heldAddr = conn, primary
+			st.hold(s, conn, primary)
 		}
 	}
 	if rw == nil {
@@ -394,6 +410,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	}
 	rw.payload = nil
 	rw.commit()
+	s.cancel.busy() // before the rest of the request goes out
 	if w.writes && st.heldAddr == primary {
 		st.wroteThisTx = true
 	}
@@ -461,6 +478,8 @@ func (s *session) exchange(ctx context.Context, conn net.Conn, rest []segment, t
 // settle decides what happens to the held backend once a request's reply has
 // been relayed, and reports whether the session is over (because it pinned).
 func (s *session) settle(ctx context.Context, st *routeState, status protocol.TxStatus, breaks bool, rw *rewriter) (done bool) {
+	// The request's last ReadyForQuery is in, so the backend is idle.
+	s.cancel.idle()
 	st.status = status
 	if status == protocol.StatusIdle {
 		st.ctxChanged = false
@@ -473,6 +492,11 @@ func (s *session) settle(ctx context.Context, st *routeState, status protocol.Tx
 	if status != protocol.StatusIdle {
 		return false // still in a transaction: keep the backend pinned
 	}
+	// The client has its ReadyForQuery, so the request is over and a cancel
+	// from here on has nothing of its to stop. Shut cancels out before the
+	// fence query and the release, which ask letGo again and get the same
+	// answer.
+	s.cancel.letGo()
 	if st.txPooling {
 		st.stmts.left(st.held)
 		s.releaseBetweenTransactions(st.user, st.database, st.held, st.limit > 0)

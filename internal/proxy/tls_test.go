@@ -412,7 +412,7 @@ func TestTLS_RequireStillTakesCleartextCancel(t *testing.T) {
 	if n, _ := io.Copy(io.Discard, conn); n != 0 {
 		t.Fatalf("the proxy answered a cancel request with %d bytes, want none", n)
 	}
-	if !strings.Contains(p.logs.String(), "ignoring unsupported cancel request") {
+	if !strings.Contains(p.logs.String(), `msg="cancel request dropped"`) {
 		t.Errorf("cancel request wasn't read as one:\n%s", p.logs.String())
 	}
 }
@@ -437,7 +437,7 @@ func TestTLS_CancelRequestOverTLS(t *testing.T) {
 		t.Fatal("the proxy kept the cancel connection open")
 	}
 	logs := p.logs.String()
-	if !strings.Contains(logs, "ignoring unsupported cancel request") || !strings.Contains(logs, "tls=true") {
+	if !strings.Contains(logs, `msg="cancel request dropped"`) || !strings.Contains(logs, "tls=true") {
 		t.Errorf("cancel over TLS wasn't read as a cancel request:\n%s", logs)
 	}
 	if strings.Contains(logs, "startup negotiation") {

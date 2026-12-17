@@ -45,6 +45,22 @@ const (
 	ReasonFlush = "flush"
 )
 
+// Drop reason label values: why a CancelRequest went nowhere.
+const (
+	// DropUnknownKey: no live session has that pid and secret key.
+	DropUnknownKey = "unknown_key"
+	// DropNotHeld: the session holds no backend right now, so nothing of its
+	// is running (transaction pooling between transactions, say).
+	DropNotHeld = "not_held"
+	// DropIdle: the session's backend is at ReadyForQuery with nothing sent
+	// since, so there's nothing to cancel and Postgres would ignore it.
+	DropIdle = "idle"
+	// DropInFlight: a cancel for the same session is already on its way.
+	DropInFlight = "already_in_flight"
+	// DropOverloaded: too many cancels were being forwarded already.
+	DropOverloaded = "overloaded"
+)
+
 // Metrics holds pgpilot's event instruments and the registry they live on.
 type Metrics struct {
 	reg *prometheus.Registry
@@ -60,6 +76,10 @@ type Metrics struct {
 	fenceFallbacks prometheus.Counter
 	readFailovers  prometheus.Counter
 	queryLatency   *prometheus.HistogramVec
+	cancels        prometheus.Counter
+	cancelsSent    prometheus.Counter
+	cancelsDropped *prometheus.CounterVec
+	cancelErrors   prometheus.Counter
 }
 
 // New builds the metrics, registered on a fresh registry that also carries the
@@ -113,10 +133,27 @@ func New() *Metrics {
 			// ~0.5ms to ~16s, so p50/p95/p99 resolve across cheap and heavy reads.
 			Buckets: prometheus.ExponentialBuckets(0.0005, 2, 16),
 		}, []string{"target"}),
+		cancels: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Name: "cancel_requests_total",
+			Help: "CancelRequests received from clients, over TLS or not.",
+		}),
+		cancelsSent: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Name: "cancel_requests_forwarded_total",
+			Help: "CancelRequests forwarded to the backend running the session's query, and acknowledged by it closing the connection.",
+		}),
+		cancelsDropped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "cancel_requests_dropped_total",
+			Help: "CancelRequests that went nowhere, by reason: unknown_key (no session has that key), not_held (the session held no backend), idle (its backend had nothing running), already_in_flight (a cancel for the session was already on its way), overloaded (too many forwards at once).",
+		}, []string{"reason"}),
+		cancelErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Name: "cancel_forward_errors_total",
+			Help: "CancelRequests pgpilot tried to forward that failed: the backend couldn't be reached, or didn't close the cancel connection in time.",
+		}),
 	}
 	m.reg.MustRegister(
 		m.sessionsOpened, m.sessionsClosed, m.sessionsActive,
 		m.tlsSessions, m.tlsFailures, m.backendConns, m.backendTLSFail, m.routing, m.fenceFallbacks, m.readFailovers, m.queryLatency,
+		m.cancels, m.cancelsSent, m.cancelsDropped, m.cancelErrors,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -191,3 +228,16 @@ func (m *Metrics) ReadFailover() {
 func (m *Metrics) ObserveQueryLatency(target string, seconds float64) {
 	m.queryLatency.WithLabelValues(target).Observe(seconds)
 }
+
+// CancelReceived records a CancelRequest from a client.
+func (m *Metrics) CancelReceived() { m.cancels.Inc() }
+
+// CancelForwarded records a CancelRequest the backend acknowledged.
+func (m *Metrics) CancelForwarded() { m.cancelsSent.Inc() }
+
+// CancelDropped records a CancelRequest that wasn't forwarded, with one of
+// the Drop reasons.
+func (m *Metrics) CancelDropped(reason string) { m.cancelsDropped.WithLabelValues(reason).Inc() }
+
+// CancelForwardFailed records a forward that failed or timed out.
+func (m *Metrics) CancelForwardFailed() { m.cancelErrors.Inc() }

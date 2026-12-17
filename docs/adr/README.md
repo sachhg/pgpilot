@@ -22,6 +22,7 @@ explain *why* it ended up that way.
 | [0014](0014-named-prepared-statements.md) | Route named prepared statements | 15 |
 | [0015](0015-client-tls.md) | TLS between clients and pgpilot | 17 |
 | [0016](0016-backend-tls.md) | TLS from pgpilot to the backends | 18 |
+| [0017](0017-cancel-requests.md) | Forward cancel requests to the backend | 16 |
 
 ## Format
 

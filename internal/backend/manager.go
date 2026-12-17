@@ -56,6 +56,12 @@ func NewManager(primary string, users map[string]string, dialer *Dialer, cfg Poo
 	}
 }
 
+// Dialer returns the Dialer every connection of this Manager goes through.
+func (m *Manager) Dialer() *Dialer { return m.dialer }
+
+// Primary returns the primary's address, where Acquire and Release go.
+func (m *Manager) Primary() string { return m.primary }
+
 // Acquire returns a pooled connection to the primary for (user, database).
 func (m *Manager) Acquire(ctx context.Context, user, database string) (*Conn, error) {
 	return m.AcquireAt(ctx, user, database, m.primary)

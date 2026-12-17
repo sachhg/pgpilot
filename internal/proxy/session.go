@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -13,6 +12,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -60,6 +61,14 @@ type session struct {
 	// limit.
 	authTimeout time.Duration
 
+	// cancels checks CancelRequests and forwards them. cancel records the
+	// backend this session holds, for them to find.
+	cancels *canceler
+	cancel  *cancelSlot
+	// opened is set once the connection turns out to be a session rather
+	// than a cancel request, and is counted as one.
+	opened bool
+
 	// in buffers everything read from the client after startup. Routing peeks
 	// at it to find extended-protocol batches the client has already
 	// pipelined, so every post-startup read has to go through it, or buffered
@@ -94,17 +103,30 @@ func (s *session) serve(ctx context.Context) error {
 		return fmt.Errorf("startup negotiation: %w", err)
 	}
 	if pkt.isCancelRequest() {
-		// Cancel requests cannot yet be mapped to a pooled backend; ignore.
-		s.log.Debug("ignoring unsupported cancel request", "tls", s.encrypted)
+		// Checked before the require rule on purpose: pgx and older libpq
+		// send cancels in cleartext even for a TLS session. The key is what
+		// guards them.
+		s.cancels.handle(ctx, pkt, s.log.With("tls", s.encrypted))
 		return nil
 	}
+	// Anything else is a session, even one turned away below.
+	s.opened = true
+	s.metrics.SessionOpened()
+	s.log.Info("session opened", "tls", s.encrypted)
 	if s.tlsMode == config.TLSRequire && !s.encrypted {
 		return s.reject("28000", "pgpilot requires TLS: connect with sslmode=require or stricter")
 	}
 
+	if pkt.major() != 3 {
+		return s.reject("0A000", fmt.Sprintf(
+			"unsupported frontend protocol %d.%d: server supports 3.0 to 3.0", pkt.major(), pkt.minor()))
+	}
 	params, err := parseStartupParams(pkt)
 	if err != nil {
 		return s.reject("08P01", "invalid startup packet")
+	}
+	if err := s.negotiateProtocol(pkt, params); err != nil {
+		return err
 	}
 	user := params["user"]
 	if user == "" {
@@ -131,7 +153,13 @@ func (s *session) serve(ctx context.Context) error {
 	if err != nil {
 		return s.reject("53300", "could not acquire a backend connection")
 	}
-	if err := s.completeStartup(clientBackend, be); err != nil {
+	pid, secret, err := s.cancels.keys.add(s.cancel)
+	if err != nil {
+		s.manager.Discard(user, database, be)
+		return err
+	}
+	defer s.cancels.keys.remove(pid)
+	if err := s.completeStartup(clientBackend, be, pid, secret); err != nil {
 		s.manager.Discard(user, database, be)
 		return fmt.Errorf("complete startup: %w", err)
 	}
@@ -148,6 +176,7 @@ func (s *session) serve(ctx context.Context) error {
 	}
 
 	// Session mode: hold the backend for the whole session.
+	s.cancel.hold(s.manager.Primary(), be)
 	clean := false
 	defer func() { s.finishBackend(user, database, be, clean) }()
 	clean = s.relayPooled(ctx, be)
@@ -215,17 +244,13 @@ func (s *session) authenticateClient(be *pgproto3.Backend, password string) erro
 }
 
 // completeStartup finishes the client's startup after authentication: it replays
-// the backend's parameters, sends a synthesized BackendKeyData, and reports the
-// session ready.
-func (s *session) completeStartup(be *pgproto3.Backend, conn *backend.Conn) error {
+// the backend's parameters, sends the session's own BackendKeyData, and reports
+// the session ready.
+func (s *session) completeStartup(be *pgproto3.Backend, conn *backend.Conn, pid, secret uint32) error {
 	for name, value := range conn.Params() {
 		be.Send(&pgproto3.ParameterStatus{Name: name, Value: value})
 	}
-	pid, key, err := randomKeyData()
-	if err != nil {
-		return err
-	}
-	be.Send(&pgproto3.BackendKeyData{ProcessID: pid, SecretKey: key})
+	be.Send(&pgproto3.BackendKeyData{ProcessID: pid, SecretKey: secret})
 	be.Send(&pgproto3.ReadyForQuery{TxStatus: byte(protocol.StatusIdle)})
 	return be.Flush()
 }
@@ -301,7 +326,7 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 		if rw != nil {
 			terminated, feErr = relayFrontendRewritten(backendConn, s.in, rw)
 		} else {
-			terminated, feErr = relayFrontend(backendConn, s.in)
+			terminated, feErr = relayFrontend(backendConn, s.in, s.cancel.sent)
 		}
 	}
 
@@ -323,9 +348,16 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 }
 
 // finishBackend returns the backend to its pool when the session ended cleanly,
-// resetting its state first; a reset failure or an unclean end discards it.
+// resetting its state first; a reset failure, an unclean end or a cancel that
+// might still land on it discards it.
 func (s *session) finishBackend(user, database string, be *backend.Conn, clean bool) {
 	if !clean {
+		s.cancel.forget()
+		s.manager.Discard(user, database, be)
+		return
+	}
+	if !s.cancel.letGo() {
+		s.log.Debug("discarding backend a cancel request might still reach")
 		s.manager.Discard(user, database, be)
 		return
 	}
@@ -344,6 +376,11 @@ func (s *session) finishBackend(user, database string, be *backend.Conn, clean b
 // sees a clean connection. With keepStatements it leaves pgpilot's prepared
 // statements in place for the next client; otherwise it uses DISCARD ALL.
 func (s *session) releaseBetweenTransactions(user, database string, be *backend.Conn, keepStatements bool) {
+	if !s.cancel.letGo() {
+		s.log.Debug("discarding backend a cancel request might still reach")
+		s.manager.Discard(user, database, be)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), resetTimeout)
 	defer cancel()
 	reset := be.DiscardAll
@@ -456,6 +493,10 @@ func (s *session) dispatchRead(ctx context.Context, user, database string, build
 		target, routed := s.selectReadTarget(s.registry.Snapshot(), fence, fingerprint, exclude)
 		conn, err := s.manager.AcquireAt(ctx, user, database, target)
 		if err == nil {
+			// Recorded before the request goes out, and again for each
+			// backend tried, so a cancel follows the read wherever it lands.
+			s.cancel.hold(target, conn)
+			s.cancel.busy()
 			// The request depends on what the connection already has, so it's
 			// rebuilt for each one tried.
 			rw = build(conn, true)
@@ -468,6 +509,7 @@ func (s *session) dispatchRead(ctx context.Context, user, database string, build
 			}
 			// The pooled connection was alive but the backend is gone; the query
 			// never reached it, so discard and try another backend.
+			s.cancel.forget()
 			s.manager.DiscardAt(user, database, target, conn)
 			err = werr
 		}
@@ -514,6 +556,12 @@ func (s *session) primaryLSN(ctx context.Context, conn *backend.Conn) (uint64, e
 // session ended cleanly, resetting it first; otherwise it discards it.
 func (s *session) finishBackendAt(user, database, addr string, be *backend.Conn, clean bool) {
 	if !clean {
+		s.cancel.forget()
+		s.manager.DiscardAt(user, database, addr, be)
+		return
+	}
+	if !s.cancel.letGo() {
+		s.log.Debug("discarding backend a cancel request might still reach", "backend", addr)
 		s.manager.DiscardAt(user, database, addr, be)
 		return
 	}
@@ -526,9 +574,11 @@ func (s *session) finishBackendAt(user, database, addr string, be *backend.Conn,
 	s.manager.ReleaseAt(user, database, addr, be)
 }
 
-// trackBackend updates the session's transaction status from ReadyForQuery.
+// trackBackend updates the session's transaction status from ReadyForQuery,
+// and tells the cancel slot the backend answered.
 func (s *session) trackBackend(msgType byte, body []byte) error {
 	if msgType == protocol.MsgReadyForQuery {
+		s.cancel.ready()
 		if st, ok := protocol.ParseReadyForQuery(body); ok && s.tracker.Update(st) {
 			s.log.Debug("transaction status", "status", st.String())
 		}
@@ -639,8 +689,9 @@ func relayFrontendRewritten(dst io.Writer, src *bufio.Reader, rw *rewriter) (ter
 
 // relayFrontend forwards frontend messages from src to dst until the client
 // sends Terminate (which is not forwarded, so the backend can be reused) or the
-// connection ends. It reports whether the client terminated cleanly.
-func relayFrontend(dst io.Writer, src io.Reader) (terminated bool, err error) {
+// connection ends. It reports whether the client terminated cleanly. sent, if
+// set, hears the type of each message before it's written.
+func relayFrontend(dst io.Writer, src io.Reader, sent func(byte)) (terminated bool, err error) {
 	var header [5]byte
 	for {
 		if _, err := io.ReadFull(src, header[:]); err != nil {
@@ -655,6 +706,9 @@ func relayFrontend(dst io.Writer, src io.Reader) (terminated bool, err error) {
 		length := binary.BigEndian.Uint32(header[1:5])
 		if length < 4 {
 			return false, fmt.Errorf("proxy: frontend message length %d below minimum", length)
+		}
+		if sent != nil {
+			sent(header[0])
 		}
 		if _, err := dst.Write(header[:]); err != nil {
 			return false, err
@@ -702,23 +756,75 @@ func queryString(full []byte) string {
 	return string(full[5 : len(full)-1])
 }
 
-// parseStartupParams decodes the StartupMessage parameters (user, database, ...).
+// parseStartupParams decodes the StartupMessage parameters (user, database,
+// ...). It reads them itself rather than through pgproto3, which only takes
+// protocol 3.0, so a client asking for a newer 3.x can be talked down.
 func parseStartupParams(pkt startupPacket) (map[string]string, error) {
-	var sm pgproto3.StartupMessage
-	if err := sm.Decode(pkt.raw[4:]); err != nil {
-		return nil, err
+	rest := pkt.raw[8:]
+	params := map[string]string{}
+	for {
+		i := bytes.IndexByte(rest, 0)
+		if i < 0 {
+			return nil, errors.New("proxy: startup packet isn't terminated")
+		}
+		if i == 0 {
+			if len(rest) != 1 {
+				return nil, errors.New("proxy: bytes after the end of the startup packet")
+			}
+			return params, nil
+		}
+		name := string(rest[:i])
+		rest = rest[i+1:]
+		j := bytes.IndexByte(rest, 0)
+		if j < 0 {
+			return nil, fmt.Errorf("proxy: startup parameter %q has no value", name)
+		}
+		params[name] = string(rest[:j])
+		rest = rest[j+1:]
 	}
-	return sm.Parameters, nil
 }
 
-// randomKeyData generates a synthesized BackendKeyData for the client. pgpilot
-// does not yet support cancellation, so these values are not mapped to a backend.
-func randomKeyData() (pid, key uint32, err error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0, 0, err
+// negotiateProtocol does what Postgres does when a client asks for a newer
+// minor version than it speaks, or sends protocol options (names starting
+// with _pq_.) it doesn't know: it sends NegotiateProtocolVersion with 3.0
+// and every such option as unrecognized, and carries on at 3.0. pgpilot
+// knows no options, so it takes them all out of params. libpq 18 with
+// max_protocol_version=3.2 or latest goes on at 3.0 after this.
+func (s *session) negotiateProtocol(pkt startupPacket, params map[string]string) error {
+	var unknown []string
+	for name := range params {
+		if strings.HasPrefix(name, "_pq_.") {
+			unknown = append(unknown, name)
+			delete(params, name)
+		}
 	}
-	return binary.BigEndian.Uint32(b[0:4]), binary.BigEndian.Uint32(b[4:8]), nil
+	if pkt.minor() == 0 && len(unknown) == 0 {
+		return nil
+	}
+	sort.Strings(unknown)
+	s.log.Debug("client asked for a newer protocol; continuing at 3.0",
+		"requested", fmt.Sprintf("%d.%d", pkt.major(), pkt.minor()), "unrecognized", unknown)
+	if _, err := s.client.Write(negotiateProtocolVersion(protocolVersion30, unknown)); err != nil {
+		return fmt.Errorf("send NegotiateProtocolVersion: %w", err)
+	}
+	return nil
+}
+
+// negotiateProtocolVersion encodes a NegotiateProtocolVersion message, which
+// the pgproto3 version pgpilot uses doesn't have. The docs call its first
+// field the newest minor version, but Postgres sends the whole version
+// number there (196608 for 3.0), and libpq reads it that way: a bare 0 is
+// taken as a downgrade to before 3.0 and refused.
+func negotiateProtocolVersion(version uint32, unrecognized []string) []byte {
+	body := binary.BigEndian.AppendUint32(nil, version)
+	body = binary.BigEndian.AppendUint32(body, uint32(len(unrecognized))) //nolint:gosec // G115: a startup packet holds at most a few thousand
+	for _, name := range unrecognized {
+		body = append(body, name...)
+		body = append(body, 0)
+	}
+	out := []byte{msgNegotiateProtocolVersion}
+	out = binary.BigEndian.AppendUint32(out, uint32(len(body)+4)) //nolint:gosec // G115: bounded by the startup packet's size
+	return append(out, body...)
 }
 
 // isClosedConnErr reports whether err is the "use of closed network connection"

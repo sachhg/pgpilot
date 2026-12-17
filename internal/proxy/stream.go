@@ -31,7 +31,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		if err != nil {
 			return true, s.reject("53300", "could not acquire a backend connection")
 		}
-		st.held, st.heldAddr = conn, primary
+		st.hold(s, conn, primary)
 	}
 	if !st.txPooling {
 		s.recordFlushDecision(newlyHeld, class, st.heldAddr)
@@ -95,6 +95,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 
 	// The relay is already running, so this write can't deadlock against a
 	// backend that is waiting for its output to be read.
+	s.cancel.busy()
 	if err := writeSegments(conn, payload); err != nil {
 		return abandon()
 	}
@@ -184,6 +185,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 // continuous client relay, pinning the session to the backend for good.
 func (s *session) pinStream(ctx context.Context, st *routeState, rw *rewriter, beDone <-chan struct{}, reason string) (bool, error) {
 	s.log.Debug("pinning session to its backend", "reason", reason, "backend", st.heldAddr)
+	s.cancel.busy() // see pin
 	rw.shared = false
 	clean := s.relayRewritten(ctx, st.held, rw, nil, beDone)
 	st.stmts.left(st.held)

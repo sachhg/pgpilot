@@ -141,7 +141,7 @@ func TestRelayFrontend_InterceptsTerminate(t *testing.T) {
 	src := bytes.NewReader(append(append([]byte{}, query...), term...))
 
 	var dst bytes.Buffer
-	terminated, err := relayFrontend(&dst, src)
+	terminated, err := relayFrontend(&dst, src, nil)
 	if err != nil {
 		t.Fatalf("relayFrontend: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestRelayFrontend_InterceptsTerminate(t *testing.T) {
 func TestRelayFrontend_CloseWithoutTerminate(t *testing.T) {
 	query := framedMessage('Q', []byte("x\x00"))
 	var dst bytes.Buffer
-	terminated, err := relayFrontend(&dst, bytes.NewReader(query))
+	terminated, err := relayFrontend(&dst, bytes.NewReader(query), nil)
 	if err != nil {
 		t.Fatalf("relayFrontend: %v", err)
 	}

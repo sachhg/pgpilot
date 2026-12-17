@@ -3,8 +3,10 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,14 +55,20 @@ type fakePG struct {
 	// hidden makes every connection report a statement made with SQL
 	// PREPARE, as if a trigger had planted one.
 	hidden atomic.Bool
+	// hangCancels makes the server take a CancelRequest and then never
+	// close the connection, like a backend that's stuck or far away.
+	hangCancels atomic.Bool
 
-	mu     sync.Mutex
-	nextID int      // connection counter, for row tags
-	execs  []string // every statement run, in order
-	resets int      // statement resets run between transactions
-	conns  map[net.Conn]bool
-	state  map[string]*fakeConn // by connection id
-	wg     sync.WaitGroup
+	mu sync.Mutex
+	// cancels is every CancelRequest this server got, in order.
+	cancels []fakeCancel
+	byPID   map[uint32]*fakeConn
+	nextID  int      // connection counter, for row tags
+	execs   []string // every statement run, in order
+	resets  int      // statement resets run between transactions
+	conns   map[net.Conn]bool
+	state   map[string]*fakeConn // by connection id
+	wg      sync.WaitGroup
 }
 
 func startFakePG(t *testing.T, name string, replica bool) *fakePG {
@@ -69,7 +77,7 @@ func startFakePG(t *testing.T, name string, replica bool) *fakePG {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakePG{name: name, replica: replica, ln: ln, conns: map[net.Conn]bool{}, state: map[string]*fakeConn{}}
+	f := &fakePG{name: name, replica: replica, ln: ln, conns: map[net.Conn]bool{}, state: map[string]*fakeConn{}, byPID: map[uint32]*fakeConn{}}
 	f.failParse.Store("")
 	f.wide.Store(textOID)
 	f.wg.Add(1)
@@ -173,25 +181,49 @@ type fakeConn struct {
 	types    map[string]uint32 // last column type of each statement, and of each portal
 	ptypes   map[string]uint32
 	skipping bool // after an error in an extended batch, until Sync
+
+	// pid and key are what this connection sent in BackendKeyData.
+	pid, key uint32
+	// current is the last statement the client sent, and sleeping is set
+	// while a pg_sleep runs, for a cancel to close. Both are under f.mu.
+	current  string
+	sleeping chan struct{}
+}
+
+// fakeCancel is one CancelRequest a fakePG got.
+type fakeCancel struct {
+	conn   string // the connection it named, "" for an unknown key
+	during string // that connection's last statement when it arrived
+	hit    bool   // it stopped a pg_sleep
 }
 
 func (f *fakePG) serve(c net.Conn) {
 	be := pgproto3.NewBackend(c, c)
-	if err := f.startup(be); err != nil {
+	first, err := be.ReceiveStartupMessage()
+	if err != nil {
+		return
+	}
+	if cr, ok := first.(*pgproto3.CancelRequest); ok {
+		f.cancel(c, cr)
 		return
 	}
 	f.mu.Lock()
 	f.nextID++
 	id := fmt.Sprintf("%s#%d", f.name, f.nextID)
-	f.mu.Unlock()
 	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, params: map[string]int{}, portals: map[string]string{},
-		types: map[string]uint32{}, ptypes: map[string]uint32{}}
+		types: map[string]uint32{}, ptypes: map[string]uint32{}, pid: uint32(1000 + f.nextID), key: uint32(f.nextID)*7919 + 17}
+	f.mu.Unlock()
+	if err := f.startup(be, fc); err != nil {
+		return
+	}
 	f.mu.Lock()
 	f.state[id] = fc
+	f.byPID[fc.pid] = fc
 	f.mu.Unlock()
 	defer func() {
 		f.mu.Lock()
 		delete(f.state, id)
+		delete(f.byPID, fc.pid)
 		f.mu.Unlock()
 	}()
 	for {
@@ -205,10 +237,36 @@ func (f *fakePG) serve(c net.Conn) {
 	}
 }
 
-func (f *fakePG) startup(be *pgproto3.Backend) error {
-	if _, err := be.ReceiveStartupMessage(); err != nil {
-		return err
+// cancel acts on a CancelRequest the way Postgres does: a pg_sleep running
+// on the connection it names stops with 57014, and otherwise nothing
+// happens. It never answers; the caller closes the connection.
+func (f *fakePG) cancel(c net.Conn, cr *pgproto3.CancelRequest) {
+	if f.hangCancels.Load() {
+		_, _ = io.Copy(io.Discard, c) // until the other end gives up
+		return
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var got fakeCancel
+	if fc := f.byPID[cr.ProcessID]; fc != nil && fc.key == cr.SecretKey {
+		got.conn, got.during = fc.id, fc.current
+		if fc.sleeping != nil {
+			close(fc.sleeping)
+			fc.sleeping = nil
+			got.hit = true
+		}
+	}
+	f.cancels = append(f.cancels, got)
+}
+
+// cancelsSeen returns the CancelRequests this server has got.
+func (f *fakePG) cancelsSeen() []fakeCancel {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeCancel(nil), f.cancels...)
+}
+
+func (f *fakePG) startup(be *pgproto3.Backend, fc *fakeConn) error {
 	srv, err := scram.NewServer(fakePassword, false)
 	if err != nil {
 		return err
@@ -253,7 +311,7 @@ func (f *fakePG) startup(be *pgproto3.Backend) error {
 	be.Send(&pgproto3.AuthenticationSASLFinal{Data: []byte(serverFinal)})
 	be.Send(&pgproto3.AuthenticationOk{})
 	be.Send(&pgproto3.ParameterStatus{Name: "server_version", Value: "16.0"})
-	be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: 2})
+	be.Send(&pgproto3.BackendKeyData{ProcessID: fc.pid, SecretKey: fc.key})
 	be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 	return be.Flush()
 }
@@ -265,6 +323,7 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	case *pgproto3.Query:
 		fc.f.mu.Lock()
 		delete(fc.stmts, "") // a simple query drops the unnamed statement
+		fc.current = m.String
 		fc.f.mu.Unlock()
 		switch {
 		case strings.TrimSpace(m.String) == ";" || m.String == "":
@@ -375,6 +434,9 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 			fc.fail("34000", fmt.Sprintf("portal %q does not exist", m.Portal), true)
 			return true
 		}
+		fc.f.mu.Lock()
+		fc.current = sql
+		fc.f.mu.Unlock()
 		fc.run(sql, true)
 	case *pgproto3.Close:
 		if m.ObjectType == 'S' {
@@ -504,6 +566,18 @@ func (fc *fakeConn) run(sql string, extended bool) {
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DO")})
 	case upper == "SELECT PG_CURRENT_WAL_LSN()" && f.lsnFails.Load():
 		fc.fail("XX000", "could not read the WAL position", extended)
+	case strings.HasPrefix(upper, "SELECT PG_SLEEP("), strings.HasPrefix(upper, "SELECT SLOW_READ("):
+		// slow_read is pg_sleep under a name routing takes for a read,
+		// since pg_sleep is volatile and goes to the primary.
+		if !fc.sleep(upper) {
+			fc.fail("57014", "canceling statement due to user request", extended)
+			return
+		}
+		if !extended {
+			be.Send(fakeRowDescription())
+		}
+		be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte(f.name), []byte(sql), []byte(fc.id)}})
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 	case upper == "SELECT PG_CURRENT_WAL_LSN()":
 		be.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("lsn"), DataTypeOID: 25}}})
 		be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte(fmt.Sprintf("0/%X", f.lsn.Load()))}})
@@ -523,6 +597,33 @@ func (fc *fakeConn) run(sql string, extended bool) {
 	default:
 		f.lsn.Add(1)
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 1")})
+	}
+}
+
+// sleep plays pg_sleep(n) and reports whether it ran to the end, rather
+// than being cancelled.
+func (fc *fakeConn) sleep(upper string) bool {
+	arg := upper[strings.IndexByte(upper, '(')+1:]
+	secs, err := strconv.ParseFloat(strings.TrimSuffix(arg, ")"), 64)
+	if err != nil {
+		secs = 5
+	}
+	ch := make(chan struct{})
+	fc.f.mu.Lock()
+	fc.sleeping = ch
+	fc.f.mu.Unlock()
+	t := time.NewTimer(time.Duration(secs * float64(time.Second)))
+	defer t.Stop()
+	select {
+	case <-ch:
+		return false
+	case <-t.C:
+		fc.f.mu.Lock()
+		if fc.sleeping == ch {
+			fc.sleeping = nil
+		}
+		fc.f.mu.Unlock()
+		return true
 	}
 }
 
@@ -687,6 +788,8 @@ type fakeClient struct {
 	t    *testing.T
 	conn net.Conn
 	fe   *pgproto3.Frontend
+	// pid and key are what the proxy sent in BackendKeyData.
+	pid, key uint32
 }
 
 func (fc *fakeCluster) connect(t *testing.T) *fakeClient {
@@ -709,7 +812,11 @@ func (fc *fakeCluster) connect(t *testing.T) *fakeClient {
 		t.Fatalf("handshake: %v", err)
 	}
 	c := &fakeClient{t: t, conn: conn, fe: fe}
-	c.untilReady()
+	for _, m := range c.untilReady().msgs {
+		if k, ok := m.(*pgproto3.BackendKeyData); ok {
+			c.pid, c.key = k.ProcessID, k.SecretKey
+		}
+	}
 	return c
 }
 
