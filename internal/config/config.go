@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/router"
+	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
 // Config is the top-level pgpilot configuration.
@@ -25,6 +26,45 @@ type Config struct {
 	Fencing       Fencing       `json:"fencing"`
 	Routing       Routing       `json:"routing"`
 	Observability Observability `json:"observability"`
+	TLS           TLS           `json:"tls"`
+}
+
+// TLS-mode values.
+const (
+	// TLSDisable answers every SSLRequest with N, so clients stay in cleartext.
+	TLSDisable = "disable"
+	// TLSAllow runs TLS for clients that ask for it and lets the rest connect
+	// in cleartext.
+	TLSAllow = "allow"
+	// TLSRequire runs TLS for clients that ask for it and turns away cleartext
+	// StartupMessages with SQLSTATE 28000 before authentication.
+	TLSRequire = "require"
+)
+
+// TLS configures TLS between clients and pgpilot.
+type TLS struct {
+	// Mode is "disable", "allow" or "require". It defaults to "allow" when
+	// CertFile is set and "disable" otherwise.
+	Mode string `json:"mode"`
+	// CertFile and KeyFile are the PEM certificate chain and private key
+	// pgpilot presents to clients.
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
+	// ClientCAFile, when set, turns on mutual TLS: a client that negotiates TLS
+	// has to present a certificate signed by one of these CAs.
+	ClientCAFile string `json:"client_ca_file"`
+	// MinVersion is the oldest TLS version accepted, "1.2" (default) or "1.3".
+	MinVersion string `json:"min_version"`
+}
+
+// Settings returns the file paths and version in the form tlsconf loads.
+func (t TLS) Settings() tlsconf.ServerSettings {
+	return tlsconf.ServerSettings{
+		CertFile:     t.CertFile,
+		KeyFile:      t.KeyFile,
+		ClientCAFile: t.ClientCAFile,
+		MinVersion:   t.MinVersion,
+	}
 }
 
 // Observability configures the metrics and profiling HTTP endpoint.
@@ -184,6 +224,15 @@ func (c *Config) applyDefaults() {
 	if c.Routing.Policy == "" {
 		c.Routing.Policy = router.PolicyLeastInFlight
 	}
+	if c.TLS.Mode == "" {
+		c.TLS.Mode = TLSDisable
+		if c.TLS.CertFile != "" {
+			c.TLS.Mode = TLSAllow
+		}
+	}
+	if c.TLS.MinVersion == "" {
+		c.TLS.MinVersion = tlsconf.Version12
+	}
 }
 
 func (c *Config) validate() error {
@@ -223,6 +272,26 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("config: routing.policy must be %q, %q, or %q, got %q",
 			router.PolicyRoundRobin, router.PolicyLeastInFlight, router.PolicyScored, c.Routing.Policy)
+	}
+	return c.TLS.validate()
+}
+
+// validate checks the mode and, when TLS is on, loads the files so a missing
+// file or a key that doesn't match the cert fails at startup (or fails a
+// SIGHUP reload) instead of on the first client.
+func (t TLS) validate() error {
+	switch t.Mode {
+	case TLSDisable:
+		return nil
+	case TLSAllow, TLSRequire:
+	default:
+		return fmt.Errorf("config: tls.mode must be %q, %q, or %q, got %q", TLSDisable, TLSAllow, TLSRequire, t.Mode)
+	}
+	if t.CertFile == "" || t.KeyFile == "" {
+		return fmt.Errorf("config: tls.mode %q needs tls.cert_file and tls.key_file", t.Mode)
+	}
+	if _, err := tlsconf.NewServer(t.Settings()); err != nil {
+		return fmt.Errorf("config: %w", err)
 	}
 	return nil
 }
