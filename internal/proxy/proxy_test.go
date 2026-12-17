@@ -31,8 +31,15 @@ func framedMessage(msgType byte, body []byte) []byte {
 // scramClientHandshake plays a SCRAM-SHA-256 client against pgpilot's server side
 // over conn, expecting to reach AuthenticationOk.
 func scramClientHandshake(conn net.Conn, password string) error {
-	fe := pgproto3.NewFrontend(conn, conn)
+	return scramHandshakeOn(pgproto3.NewFrontend(conn, conn), password)
+}
 
+// scramHandshakeOn is scramClientHandshake on a frontend the caller goes on
+// reading with. The frontend buffers what it reads, and the proxy can send
+// the rest of the startup right behind AuthenticationOk, so a second
+// frontend on the same connection could wait for messages the first one
+// already took.
+func scramHandshakeOn(fe *pgproto3.Frontend, password string) error {
 	msg, err := fe.Receive()
 	if err != nil {
 		return err

@@ -704,10 +704,11 @@ func (fc *fakeCluster) connect(t *testing.T) *fakeClient {
 	if _, err := conn.Write(startup); err != nil {
 		t.Fatal(err)
 	}
-	if err := scramClientHandshake(conn, fakePassword); err != nil {
+	fe := pgproto3.NewFrontend(conn, conn)
+	if err := scramHandshakeOn(fe, fakePassword); err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
-	c := &fakeClient{t: t, conn: conn, fe: pgproto3.NewFrontend(conn, conn)}
+	c := &fakeClient{t: t, conn: conn, fe: fe}
 	c.untilReady()
 	return c
 }
