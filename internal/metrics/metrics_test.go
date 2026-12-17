@@ -30,9 +30,14 @@ func TestMetrics_RecordsEvents(t *testing.T) {
 	m.RoutingDecision(metrics.TargetReplica, metrics.ReasonRead)
 	m.FenceFallback()
 	m.ObserveQueryLatency(metrics.TargetReplica, 0.01)
+	m.TLSSession("TLS 1.3")
+	m.TLSSession("TLS 1.3")
+	m.TLSHandshakeFailed()
 
 	body := scrape(t, m)
 	want := []string{
+		`pgpilot_client_tls_sessions_total{version="TLS 1.3"} 2`,
+		"pgpilot_client_tls_handshake_failures_total 1",
 		"pgpilot_sessions_opened_total 3",
 		"pgpilot_sessions_closed_total 1",
 		"pgpilot_sessions_active 2",
