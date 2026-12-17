@@ -81,6 +81,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused when pgpilot has one for the user. Turning it off on reload retires
   connections that got in on trust.
 
+- Named prepared statements are routed (Phase 15). pgpilot keeps each session's
+  statement names and prepares statements on backend connections under its
+  own names (`pgpilot_<n>`), shared between sessions that use the same SQL and
+  parameter types, and prepares one again on a connection that doesn't have
+  it. pgx's default cache-statement mode, and pgjdbc and psycopg 3 past
+  `prepareThreshold`, now get read/write routing, fencing and transaction
+  pooling instead of pinning to the primary. Errors that mention a statement
+  use the client's name. Rationale in
+  `docs/adr/0014-named-prepared-statements.md`.
+- `pool.max_prepared_statements` (default 200) caps the statements pgpilot
+  keeps on each backend connection, closing the least recently used. 0 turns
+  named-statement routing off, and named statements pin the session like
+  before.
+
 ### Changed
 
 - pgpilot now sends SSLRequest to every backend by default (`backend_tls`

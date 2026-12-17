@@ -343,14 +343,21 @@ statement. Everything up to each Sync is routed as one batch under the same
 rules, and batches a client pipelines stay on one backend so replies come back
 in order. That covers pgx in exec, describe-exec and cache-describe modes,
 node-postgres, and the first executions of a query in pgjdbc and psycopg 3. A
-named prepared statement or portal still pins the session to the primary, and
-that includes pgx's default cache-statement mode and pgjdbc and psycopg 3 once
-a query has run five times. Routing named statements is the next phase. A
 batch that sends Flush before Sync goes to the primary, because the rest of it
 isn't visible yet. A statement that leaves session state behind (a SET or
 set_config, a temp table, a session advisory lock, LISTEN, a WITH HOLD cursor)
 pins the session to the primary even when it only reads. Design in
 [`docs/adr/0013-extended-protocol-routing.md`](docs/adr/0013-extended-protocol-routing.md).
+
+Named prepared statements route the same way. That's pgx's default
+cache-statement mode, and pgjdbc and psycopg 3 once a query has run five times.
+pgpilot prepares each statement on a backend connection under a name of its own
+(`pgpilot_<n>`), shares it between sessions that use the same SQL, and prepares
+it again on whatever connection a request lands on if that one doesn't have it
+yet. `pool.max_prepared_statements` (default 200) caps how many it keeps on
+each connection, dropping the least recently used. Set it to 0 to make named
+statements pin the session to the primary instead. Design in
+[`docs/adr/0014-named-prepared-statements.md`](docs/adr/0014-named-prepared-statements.md).
 
 ### Routing policies
 
@@ -424,7 +431,9 @@ set (and the TLS settings on both sides) without a restart. See
 `pool.mode` is `session` (a client holds one backend for its session) or
 `transaction` (a backend returns to the pool between transactions), with
 `pg_query`-based pinning of sessions that use a feature transaction pooling would
-break. See
+break. Named prepared statements work in transaction mode without pinning, and
+stay on a backend between transactions unless `pool.max_prepared_statements` is
+0. See
 [`docs/adr/0005-transaction-pooling-and-feature-detection.md`](docs/adr/0005-transaction-pooling-and-feature-detection.md).
 
 ## Benchmarks
