@@ -83,27 +83,41 @@ type Server struct {
 // NewServer loads the settings and returns a Server, or an error if any file
 // is missing, unreadable or doesn't parse.
 func NewServer(set ServerSettings) (*Server, error) {
-	s := &Server{}
-	if err := s.Reload(set); err != nil {
+	cfg, err := BuildServerConfig(set)
+	if err != nil {
 		return nil, err
 	}
-	return s, nil
+	return NewServerFromConfig(cfg), nil
 }
 
-// Reload loads the settings again and swaps them in. Handshakes already under
-// way finish with the old config, and new ones get the new one. On error the
-// old config stays in place.
+// NewServerFromConfig returns a Server that starts out serving cfg, which
+// should come from BuildServerConfig.
+func NewServerFromConfig(cfg *tls.Config) *Server {
+	s := &Server{}
+	s.Swap(cfg)
+	return s
+}
+
+// Reload loads the settings again and swaps them in. On error the old config
+// stays in place.
 func (s *Server) Reload(set ServerSettings) error {
-	cfg, err := buildServerConfig(set)
+	cfg, err := BuildServerConfig(set)
 	if err != nil {
 		return err
 	}
-	s.cur.Store(cfg)
+	s.Swap(cfg)
 	return nil
 }
 
+// Swap puts cfg in service. Handshakes already under way finish with the old
+// config, and new ones get cfg. It can't fail, so a caller that built cfg
+// first can apply it as the step of a reload that nothing else depends on.
+func (s *Server) Swap(cfg *tls.Config) {
+	s.cur.Store(cfg)
+}
+
 // Config returns a tls.Config for tls.Server that picks up the current
-// settings for every handshake, so it survives a Reload.
+// settings for every handshake, so it survives a Reload or Swap.
 func (s *Server) Config() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -113,7 +127,9 @@ func (s *Server) Config() *tls.Config {
 	}
 }
 
-func buildServerConfig(set ServerSettings) (*tls.Config, error) {
+// BuildServerConfig loads the files named in set and returns the tls.Config
+// to serve them with.
+func BuildServerConfig(set ServerSettings) (*tls.Config, error) {
 	minVersion := set.MinVersion
 	if minVersion == "" {
 		minVersion = Version12
@@ -138,6 +154,11 @@ func buildServerConfig(set ServerSettings) (*tls.Config, error) {
 		}
 		cfg.ClientCAs = pool
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		// A resumed session skips the client certificate check, and whether
+		// a ticket minted under an old client CA still resumes after the CA
+		// is rotated out depends on the Go version. With mTLS on, every
+		// handshake is a full one, so a reload that drops a CA always bites.
+		cfg.SessionTicketsDisabled = true
 	}
 	return cfg, nil
 }

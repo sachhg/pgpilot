@@ -189,3 +189,72 @@ func TestServer_ReloadSwapsCertAndKeepsOldOnError(t *testing.T) {
 		t.Fatalf("served %s after a failed reload, want the second cert still", got)
 	}
 }
+
+// resumes connects twice with one session cache and reports whether the
+// second connection resumed the first one's session.
+func resumes(t *testing.T, srv *tls.Config, client *tls.Config) bool {
+	t.Helper()
+	client.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+	var resumed bool
+	for i := 0; i < 2; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s := tls.Server(c, srv)
+			if s.Handshake() == nil {
+				_, _ = s.Write([]byte{1}) // a TLS 1.3 ticket goes out before this
+			}
+			_ = s.Close()
+		}()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		tc := tls.Client(c, client)
+		// Read can return the byte along with io.EOF when close_notify is
+		// already buffered behind it, so look at n.
+		if n, err := tc.Read(make([]byte, 1)); n != 1 {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		resumed = tc.ConnectionState().DidResume
+		_ = tc.Close()
+		_ = ln.Close()
+	}
+	return resumed
+}
+
+func TestServer_NoSessionResumptionWithClientCA(t *testing.T) {
+	ca := tlstest.NewCA(t, "test-ca")
+	dir := t.TempDir()
+	cert, key := writeLeaf(t, dir, "server", ca.Server(t, "localhost"))
+	caFile := tlstest.WriteFile(t, dir, "ca.crt", ca.PEM)
+	clientCert := ca.Client(t, "pgpilot").TLSCertificate(t)
+
+	for _, v := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		client := func() *tls.Config {
+			return &tls.Config{RootCAs: ca.Pool(), ServerName: "localhost", MaxVersion: v,
+				Certificates: []tls.Certificate{clientCert}}
+		}
+		plain, err := NewServer(ServerSettings{CertFile: cert, KeyFile: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resumes(t, plain.Config(), client()) {
+			t.Fatalf("%s: no resumption even without mTLS, so this test proves nothing", tls.VersionName(v))
+		}
+		mtls, err := NewServer(ServerSettings{CertFile: cert, KeyFile: key, ClientCAFile: caFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resumes(t, mtls.Config(), client()) {
+			t.Errorf("%s: a session resumed with mTLS on, skipping the client cert check", tls.VersionName(v))
+		}
+	}
+}
