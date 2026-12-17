@@ -280,7 +280,12 @@ pgpilot also makes the backend prove it knows the password: it only accepts
 AuthenticationOk once the server's SCRAM signature checks out. A backend that
 lets pgpilot in without asking for a password (trust auth) is refused, since
 that's what an impostor in the path would do. If your backends really use
-trust, set `"backend_auth": {"allow_trust": true}`.
+trust, set `"backend_auth": {"allow_trust": true}`. Turning it back off on
+reload retires the trust connections the same way a `backend_tls` change does.
+
+Upgrading: if `pg_hba.conf` uses trust for the users pgpilot connects as, set
+`backend_auth.allow_trust` before you upgrade, or pgpilot will refuse those
+backends.
 
 pgpilot reads the server's one-byte answer to SSLRequest straight off the
 socket and drops the connection if anything else arrived with it, the fix

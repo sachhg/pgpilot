@@ -257,7 +257,13 @@ A server that asks for no password at all (trust in `pg_hba.conf`) is
 refused too when pgpilot has a password for the user, because that's exactly
 what an impostor would do. Backends that really use trust need
 `"backend_auth": {"allow_trust": true}`. It's off by default and SIGHUP
-applies a change to the next connection. A user with an empty password
+applies a change to the next connection. Turning it off also retires the
+connections that got in on trust: each connection remembers whether it did,
+and `Conn.Stale` reports it once the setting is off, so the pool and the
+health poller treat it like a `backend_tls` change. That was simpler than
+folding `backend_auth` into the TLS generation, and it leaves SCRAM
+connections alone. Deployments that use trust today have to set it when
+they upgrade. A user with an empty password
 skips the check too, since there's nothing to check with, but pgpilot checks
 clients against that same password, so that's no real option.
 

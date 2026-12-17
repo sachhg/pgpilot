@@ -78,7 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `backend_auth.allow_trust` (off by default) lets pgpilot into a backend
   that uses trust auth. Without it, a backend that asks for no password is
-  refused when pgpilot has one for the user.
+  refused when pgpilot has one for the user. Turning it off on reload retires
+  connections that got in on trust.
 
 ### Changed
 
@@ -92,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cluster with `make down && make up`.
 - `k8s/deployment.yaml` mounts an optional `pgpilot-backend-ca` ConfigMap at
   `/etc/pgpilot-backend-ca` for the database's CA bundle.
+- Backends that let pgpilot in with `trust` auth (no password exchange) are
+  now refused unless `backend_auth.allow_trust` is `true`. If your
+  `pg_hba.conf` uses trust for the users pgpilot connects as, set it when you
+  upgrade or pgpilot can't reach the backend.
 
 - The Dockerfile takes `VERSION`, `COMMIT`, and `GO_VERSION` build args, builds
   with Go 1.27 (was 1.22), and sets OCI labels so the GHCR package links back
