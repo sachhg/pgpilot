@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/sachhg/pgpilot/internal/config"
 )
 
 // The victim's statement is a write (nextval), so it runs on the primary,
@@ -75,4 +77,36 @@ CREATE OR REPLACE FUNCTION public.upper(x int) RETURNS int LANGUAGE plpgsql AS $
 	t.Cleanup(func() { execOn(t, compose, "primary", "DROP FUNCTION IF EXISTS public.upper(int)") })
 	// FOR UPDATE keeps it on the primary.
 	r3Victim(t, "SELECT upper(1) FROM r3_t FOR UPDATE")
+}
+
+// A client that connects after the table changed parses for real, so it
+// never meets an old copy's 0A000. psycopg got 0A000, 7, 7 here through
+// pgpilot and 7, 7, 7 straight from Postgres.
+func TestReview3FreshClientAfterAddColumn(t *testing.T) {
+	for _, mode := range []string{"transaction pooling", "routing"} {
+		compose := requireCluster(t)
+		execOn(t, compose, "primary", "DROP TABLE IF EXISTS r3_fresh; CREATE TABLE r3_fresh (a int, v int); INSERT INTO r3_fresh VALUES (1, 7)")
+		var port int
+		if mode == "routing" {
+			port = startRoutingProxySize(t, 1)
+		} else {
+			port = startProxy(t, config.ModeTransaction, 1)
+		}
+		ctx := context.Background()
+		const q = "SELECT * FROM r3_fresh WHERE a = $1"
+		old := connectPgx(t, port, cacheMode)
+		rows, err := old.Query(ctx, q, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		execOn(t, compose, "primary", "ALTER TABLE r3_fresh ADD COLUMN w int DEFAULT 99")
+		fresh := connectPgx(t, port, cacheMode)
+		for i := 0; i < 3; i++ {
+			var a, v, w int
+			if err := fresh.QueryRow(ctx, q, 1).Scan(&a, &v, &w); err != nil || v != 7 || w != 99 {
+				t.Errorf("%s: fresh client attempt %d: %d %d %v, want 7 99", mode, i, v, w, err)
+			}
+		}
+	}
 }
