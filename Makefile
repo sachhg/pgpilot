@@ -58,7 +58,8 @@ bench-suite: ## Run the full benchmark suite (needs `make up` and `make bench-up
 smoke: ## Run the cluster smoke test (needs `make up` first)
 	go test -tags=integration -count=1 -v ./test/smoke/...
 
-itest: ## Run end-to-end integration tests (needs `make up` first)
+itest: ## Run the integration tests, package-level and end-to-end (needs `make up` first)
+	go test -tags=integration -count=1 ./internal/...
 	go test -tags=integration -count=1 -v ./test/integration/...
 
 clean: ## Remove build artifacts
