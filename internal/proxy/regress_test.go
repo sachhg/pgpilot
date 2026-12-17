@@ -14,6 +14,7 @@ import (
 	"github.com/sachhg/pgpilot/internal/classify"
 	"github.com/sachhg/pgpilot/internal/config"
 	"github.com/sachhg/pgpilot/internal/metrics"
+	"github.com/sachhg/pgpilot/internal/protocol"
 )
 
 // TestExchange_DoesNotDeadlockOnABigRequest plays a backend that sends its
@@ -38,7 +39,7 @@ func TestExchange_DoesNotDeadlockOnABigRequest(t *testing.T) {
 	s := &session{client: clientEnd}
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.exchange(context.Background(), proxyEnd, request, 1, false)
+		_, err := s.exchange(context.Background(), proxyEnd, request, trackerFor(protocol.MsgSync))
 		done <- err
 	}()
 	select {
@@ -60,7 +61,7 @@ func TestExchange_CancelUnblocksAStuckWrite(t *testing.T) {
 	s := &session{client: clientEnd}
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.exchange(ctx, proxyEnd, []byte("never read"), 1, false)
+		_, err := s.exchange(ctx, proxyEnd, []byte("never read"), trackerFor(protocol.MsgSync))
 		done <- err
 	}()
 	time.Sleep(20 * time.Millisecond)

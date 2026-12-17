@@ -40,10 +40,15 @@ type fakePG struct {
 	// lsnFails makes pg_current_wal_lsn() fail, like a primary in trouble.
 	lsnFails atomic.Bool
 
+	// failParse makes a Parse whose SQL contains it fail, like a statement
+	// whose table was dropped since it was first prepared.
+	failParse atomic.Value // string
+
 	mu     sync.Mutex
 	nextID int      // connection counter, for row tags
 	execs  []string // every statement run, in order
 	conns  map[net.Conn]bool
+	state  map[string]*fakeConn // by connection id
 	wg     sync.WaitGroup
 }
 
@@ -53,7 +58,8 @@ func startFakePG(t *testing.T, name string, replica bool) *fakePG {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakePG{name: name, replica: replica, ln: ln, conns: map[net.Conn]bool{}}
+	f := &fakePG{name: name, replica: replica, ln: ln, conns: map[net.Conn]bool{}, state: map[string]*fakeConn{}}
+	f.failParse.Store("")
 	f.wg.Add(1)
 	go func() {
 		defer f.wg.Done()
@@ -100,6 +106,33 @@ func (f *fakePG) ran() []string {
 	return append([]string(nil), f.execs...)
 }
 
+// statements returns the named prepared statements on each open connection,
+// by connection id.
+func (f *fakePG) statements() map[string][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string][]string{}
+	for id, fc := range f.state {
+		for name := range fc.stmts {
+			if name != "" {
+				out[id] = append(out[id], name)
+			}
+		}
+	}
+	return out
+}
+
+// parses counts the Parses this server has run for sql.
+func (f *fakePG) parses(sql string) int {
+	n := 0
+	for _, r := range f.ran() {
+		if r == "parse "+sql {
+			n++
+		}
+	}
+	return n
+}
+
 func (f *fakePG) record(sql string) {
 	f.mu.Lock()
 	f.execs = append(f.execs, sql)
@@ -113,6 +146,7 @@ type fakeConn struct {
 	be       *pgproto3.Backend
 	tx       byte
 	stmts    map[string]string
+	params   map[string]int // parameter types each statement declared
 	portals  map[string]string
 	skipping bool // after an error in an extended batch, until Sync
 }
@@ -126,7 +160,15 @@ func (f *fakePG) serve(c net.Conn) {
 	f.nextID++
 	id := fmt.Sprintf("%s#%d", f.name, f.nextID)
 	f.mu.Unlock()
-	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, portals: map[string]string{}}
+	fc := &fakeConn{f: f, id: id, be: be, tx: 'I', stmts: map[string]string{}, params: map[string]int{}, portals: map[string]string{}}
+	f.mu.Lock()
+	f.state[id] = fc
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.state, id)
+		f.mu.Unlock()
+	}()
 	for {
 		msg, err := be.Receive()
 		if err != nil {
@@ -196,7 +238,9 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	be := fc.be
 	switch m := msg.(type) {
 	case *pgproto3.Query:
+		fc.f.mu.Lock()
 		delete(fc.stmts, "") // a simple query drops the unnamed statement
+		fc.f.mu.Unlock()
 		if strings.TrimSpace(m.String) == ";" || m.String == "" {
 			be.Send(&pgproto3.EmptyQueryResponse{})
 		} else {
@@ -221,13 +265,34 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 	}
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
+		if _, dup := fc.stmts[m.Name]; dup && m.Name != "" {
+			fc.fail("42P05", fmt.Sprintf("prepared statement %q already exists", m.Name), true)
+			return true
+		}
+		if bad := fc.f.failParse.Load().(string); bad != "" && strings.Contains(m.Query, bad) {
+			if m.Name == "" {
+				fc.f.mu.Lock()
+				delete(fc.stmts, "")
+				fc.f.mu.Unlock()
+			}
+			fc.fail("42P01", fmt.Sprintf("relation %q does not exist", bad), true)
+			return true
+		}
 		fc.f.record("parse " + m.Query)
+		fc.f.mu.Lock()
 		fc.stmts[m.Name] = m.Query
+		fc.params[m.Name] = len(m.ParameterOIDs)
+		fc.f.mu.Unlock()
 		be.Send(&pgproto3.ParseComplete{})
 	case *pgproto3.Bind:
 		sql, ok := fc.stmts[m.PreparedStatement]
 		if !ok {
 			fc.fail("26000", fmt.Sprintf("prepared statement %q does not exist", m.PreparedStatement), true)
+			return true
+		}
+		if want := fc.params[m.PreparedStatement]; want > 0 && want != len(m.Parameters) {
+			fc.fail("08P01", fmt.Sprintf("bind message supplies %d parameters, but prepared statement %q requires %d",
+				len(m.Parameters), m.PreparedStatement, want), true)
 			return true
 		}
 		fc.portals[m.DestinationPortal] = sql
@@ -250,7 +315,9 @@ func (fc *fakeConn) handle(msg pgproto3.FrontendMessage) bool {
 		fc.run(sql, true)
 	case *pgproto3.Close:
 		if m.ObjectType == 'S' {
+			fc.f.mu.Lock()
 			delete(fc.stmts, m.Name)
+			fc.f.mu.Unlock()
 		} else {
 			delete(fc.portals, m.Name)
 		}
@@ -283,7 +350,7 @@ func (fc *fakeConn) fail(code, message string, extended bool) {
 func (fc *fakeConn) run(sql string, extended bool) {
 	f, be := fc.f, fc.be
 	upper := strings.ToUpper(strings.TrimSpace(sql))
-	if upper != "SELECT PG_CURRENT_WAL_LSN()" && upper != "DISCARD ALL" && upper != "ROLLBACK" {
+	if upper != "SELECT PG_CURRENT_WAL_LSN()" && upper != "DISCARD ALL" && upper != "ROLLBACK" && !strings.HasPrefix(upper, "CLOSE ALL;") {
 		f.record(sql)
 	}
 	switch {
@@ -293,10 +360,27 @@ func (fc *fakeConn) run(sql string, extended bool) {
 	case upper == "COMMIT" || upper == "ROLLBACK":
 		fc.tx = 'I'
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte(upper)})
-	case upper == "DISCARD ALL":
+	case upper == "DISCARD ALL", upper == "DEALLOCATE ALL":
+		f.mu.Lock()
 		fc.stmts = map[string]string{}
+		f.mu.Unlock()
 		fc.portals = map[string]string{}
-		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DISCARD ALL")})
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte(upper)})
+	case strings.HasPrefix(upper, "CLOSE ALL;"):
+		// The reset that keeps prepared statements.
+		fc.portals = map[string]string{}
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DISCARD SEQUENCES")})
+	case strings.HasPrefix(upper, "DEALLOCATE "):
+		name := strings.TrimSpace(sql[len("DEALLOCATE "):])
+		f.mu.Lock()
+		_, ok := fc.stmts[name]
+		delete(fc.stmts, name)
+		f.mu.Unlock()
+		if !ok {
+			fc.fail("26000", fmt.Sprintf("prepared statement %q does not exist", name), extended)
+			return
+		}
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DEALLOCATE")})
 	case upper == "SELECT PG_CURRENT_WAL_LSN()" && f.lsnFails.Load():
 		fc.fail("XX000", "could not read the WAL position", extended)
 	case upper == "SELECT PG_CURRENT_WAL_LSN()":
@@ -369,6 +453,11 @@ type fakeCluster struct {
 	metrics         *metrics.Metrics
 	registry        *registry.Registry
 	addr            string
+}
+
+// withStatementLimit sets pool.max_prepared_statements.
+func withStatementLimit(n int) func(*Config) {
+	return func(c *Config) { c.Users.Pool.MaxPreparedStatements = &n }
 }
 
 // startFakeCluster runs a routing proxy over fake backends. The registry polls
@@ -605,7 +694,7 @@ func routingCount(t *testing.T, m *metrics.Metrics, target, reason string) bool 
 
 // startFakeTxProxy runs a transaction-pooling proxy (no replicas) over one fake
 // primary, with a pool of maxSize connections.
-func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
+func startFakeTxProxy(t *testing.T, maxSize int, opts ...func(*Config)) (*fakeCluster, *fakePG) {
 	t.Helper()
 	primary := startFakePG(t, "primary", false)
 	cfg := &config.Config{
@@ -616,7 +705,11 @@ func startFakeTxProxy(t *testing.T, maxSize int) (*fakeCluster, *fakePG) {
 	mgr := backend.NewManager(cfg.Primary, map[string]string{fakeUser: fakePassword}, backend.NewDialer(backend.DialerConfig{}),
 		backend.PoolConfig{MaxSize: maxSize, AcquireTimeout: 2 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
-	srv, err := New(Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()})
+	pcfg := Config{ListenAddr: "127.0.0.1:0", Users: cfg, Manager: mgr, Logger: discardLogger()}
+	for _, o := range opts {
+		o(&pcfg)
+	}
+	srv, err := New(pcfg)
 	if err != nil {
 		t.Fatal(err)
 	}

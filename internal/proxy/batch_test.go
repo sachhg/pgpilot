@@ -33,15 +33,21 @@ func unnamedExec(sql string) []pgproto3.FrontendMessage {
 	}
 }
 
-// readTestBatch reads the first batch out of raw, like serveRouting does.
+// readTestBatch reads the first batch out of raw, like serveRouting does,
+// with named statements routed.
 func readTestBatch(t *testing.T, raw []byte) (*batch, *bufio.Reader) {
+	t.Helper()
+	return readTestBatchNamed(t, raw, true)
+}
+
+func readTestBatchNamed(t *testing.T, raw []byte, named bool) (*batch, *bufio.Reader) {
 	t.Helper()
 	r := bufio.NewReaderSize(bytes.NewReader(raw), clientReadBuffer)
 	msgType, full, err := readMessage(r)
 	if err != nil {
 		t.Fatalf("read first message: %v", err)
 	}
-	b, err := readBatch(r, msgType, full)
+	b, err := readBatch(r, msgType, full, named)
 	if err != nil {
 		t.Fatalf("readBatch: %v", err)
 	}
@@ -69,9 +75,6 @@ func TestReadBatch_UnnamedExecUpToSync(t *testing.T) {
 	if !b.executes || b.usesPrior || b.usesPortal {
 		t.Errorf("executes=%v usesPrior=%v usesPortal=%v", b.executes, b.usesPrior, b.usesPortal)
 	}
-	if b.lastParse == nil {
-		t.Error("lastParse not kept for replay")
-	}
 	// The batch must stop at Sync and leave the next message unread.
 	if msgType, _, err := readMessage(r); err != nil || msgType != 'Q' {
 		t.Errorf("next message = %q, %v; want the trailing Query", msgType, err)
@@ -86,34 +89,69 @@ func TestReadBatch_StopsAtFlush(t *testing.T) {
 	}
 }
 
-func TestReadBatch_NamedThingsAreUnroutable(t *testing.T) {
+func TestReadBatch_NamedThingsAreUnroutableWhenOff(t *testing.T) {
 	cases := []struct {
 		name string
 		msgs []pgproto3.FrontendMessage
+		off  bool // only unroutable with max_prepared_statements at 0
 	}{
-		{"named Parse", []pgproto3.FrontendMessage{&pgproto3.Parse{Name: "s1", Query: "SELECT 1"}}},
-		{"Bind of a named statement", []pgproto3.FrontendMessage{&pgproto3.Bind{PreparedStatement: "s1"}}},
-		{"Bind to a named portal", []pgproto3.FrontendMessage{&pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Bind{DestinationPortal: "p1"}}},
-		{"Describe of a named statement", []pgproto3.FrontendMessage{&pgproto3.Describe{ObjectType: 'S', Name: "s1"}}},
-		{"Describe of a named portal", []pgproto3.FrontendMessage{&pgproto3.Describe{ObjectType: 'P', Name: "p1"}}},
-		{"Execute of a named portal", []pgproto3.FrontendMessage{&pgproto3.Execute{Portal: "p1"}}},
-		{"Close of a named statement", []pgproto3.FrontendMessage{&pgproto3.Close{ObjectType: 'S', Name: "s1"}}},
-		{"FunctionCall", []pgproto3.FrontendMessage{&pgproto3.FunctionCall{Function: 1}}},
-		{"CopyData", []pgproto3.FrontendMessage{&pgproto3.CopyData{Data: []byte("x")}}},
+		{"named Parse", []pgproto3.FrontendMessage{&pgproto3.Parse{Name: "s1", Query: "SELECT 1"}}, true},
+		{"Bind of a named statement", []pgproto3.FrontendMessage{&pgproto3.Bind{PreparedStatement: "s1"}}, true},
+		{"Bind to a named portal", []pgproto3.FrontendMessage{&pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Bind{DestinationPortal: "p1"}}, true},
+		{"Describe of a named statement", []pgproto3.FrontendMessage{&pgproto3.Describe{ObjectType: 'S', Name: "s1"}}, true},
+		{"Describe of a named portal", []pgproto3.FrontendMessage{&pgproto3.Describe{ObjectType: 'P', Name: "p1"}}, true},
+		{"Execute of a named portal", []pgproto3.FrontendMessage{&pgproto3.Execute{Portal: "p1"}}, true},
+		{"Close of a named statement", []pgproto3.FrontendMessage{&pgproto3.Close{ObjectType: 'S', Name: "s1"}}, true},
+		{"FunctionCall", []pgproto3.FrontendMessage{&pgproto3.FunctionCall{Function: 1}}, false},
+		{"CopyData", []pgproto3.FrontendMessage{&pgproto3.CopyData{Data: []byte("x")}}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// A Sync follows, but the batch must stop at the unroutable message so
 			// the fallback forwards it and relays the rest.
 			raw := wire(t, append(tc.msgs, &pgproto3.Sync{})...)
-			b, _ := readTestBatch(t, raw)
+			b, _ := readTestBatchNamed(t, raw, false)
 			if b.unroutable == "" {
 				t.Fatal("batch is routable, want the pinning fallback")
 			}
 			if b.syncs != 0 {
 				t.Errorf("read past the unroutable message to the Sync")
 			}
+			b, _ = readTestBatchNamed(t, raw, true)
+			if tc.off && (b.unroutable != "" || b.syncs != 1) {
+				t.Errorf("with named statements routed: unroutable=%q syncs=%d, want a routable unit", b.unroutable, b.syncs)
+			}
+			if !tc.off && b.unroutable == "" {
+				t.Error("routable with named statements on, want the fallback")
+			}
 		})
+	}
+}
+
+func TestReadBatch_NamedReferences(t *testing.T) {
+	b, _ := readTestBatch(t, wire(t,
+		&pgproto3.Parse{Name: "a", Query: "SELECT 1"},
+		&pgproto3.Bind{PreparedStatement: "a", DestinationPortal: "p"},
+		&pgproto3.Execute{Portal: "p"},
+		&pgproto3.Describe{ObjectType: 'S', Name: "b"},
+		&pgproto3.Sync{}))
+	if b.unroutable != "" {
+		t.Fatalf("unroutable = %q", b.unroutable)
+	}
+	if len(b.sqls) != 1 || len(b.parsedNames) != 1 || b.parsedNames[0] != "a" {
+		t.Errorf("sqls=%q parsedNames=%q", b.sqls, b.parsedNames)
+	}
+	if len(b.refs) != 2 || b.refs[0] != "a" || b.refs[1] != "b" {
+		t.Errorf("refs = %q, want a and b", b.refs)
+	}
+	if b.usesPortal || b.usesPrior {
+		t.Errorf("usesPortal=%v usesPrior=%v, want a self-contained batch", b.usesPortal, b.usesPrior)
+	}
+
+	// A named portal from an earlier batch only exists inside a transaction.
+	b, _ = readTestBatch(t, wire(t, &pgproto3.Execute{Portal: "p"}, &pgproto3.Sync{}))
+	if !b.usesPortal {
+		t.Error("Execute of an unbound named portal not flagged usesPortal")
 	}
 }
 
@@ -136,17 +174,12 @@ func TestReadBatch_UnnamedReferences(t *testing.T) {
 		t.Error("Execute without Bind not flagged usesPortal")
 	}
 
-	// Closing the unnamed statement forgets the Parse that came before it.
-	b, _ = readTestBatch(t, wire(t, &pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Close{ObjectType: 'S'}, &pgproto3.Sync{}))
-	if !b.closed || b.lastParse != nil {
-		t.Errorf("closed=%v lastParse=%v, want the unnamed statement closed", b.closed, b.lastParse != nil)
-	}
 }
 
 func TestReadBatch_TerminateMidBatch(t *testing.T) {
 	r := bufio.NewReader(bytes.NewReader(wire(t, &pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Terminate{})))
 	msgType, full, _ := readMessage(r)
-	if _, err := readBatch(r, msgType, full); !errors.Is(err, errClientTerminated) {
+	if _, err := readBatch(r, msgType, full, true); !errors.Is(err, errClientTerminated) {
 		t.Errorf("readBatch err = %v, want errClientTerminated", err)
 	}
 }
@@ -181,7 +214,7 @@ func TestTakePipelined_GroupsWholeBufferedUnits(t *testing.T) {
 func TestTakePipelined_LeavesWhatItCannotRoute(t *testing.T) {
 	first := wire(t, append(unnamedExec("SELECT 1"), &pgproto3.Sync{})...)
 	named := wire(t, &pgproto3.Parse{Name: "s1", Query: "SELECT 2"}, &pgproto3.Sync{})
-	b, r := readTestBatch(t, append(append([]byte{}, first...), named...))
+	b, r := readTestBatchNamed(t, append(append([]byte{}, first...), named...), false)
 	takePipelined(r, b)
 	if b.syncs != 1 || b.unroutable != "" {
 		t.Fatalf("syncs=%d unroutable=%q, want only the first unit taken", b.syncs, b.unroutable)

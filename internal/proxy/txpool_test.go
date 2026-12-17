@@ -44,14 +44,14 @@ func TestTransactionMode_ReplaysUnnamedStatementAfterRelease(t *testing.T) {
 	}
 }
 
-func TestTransactionMode_NamedStatementPins(t *testing.T) {
+func TestTransactionMode_NamedStatementSurvivesOtherClients(t *testing.T) {
 	fc, _ := startFakeTxProxy(t, 2)
 	a := fc.connect(t)
 	a.send(&pgproto3.Parse{Name: "s1", Query: "SELECT 6"}, &pgproto3.Sync{})
 	a.untilReady()
 	for i := 0; i < 3; i++ {
-		// Another client between a's batches would get a's connection if it
-		// weren't pinned, and s1 would be gone from it.
+		// Another client between a's batches can take a's connection. s1 has
+		// to be there for a anyway, under whatever name the connection has.
 		fc.connect(t).servedBy("SELECT 0")
 		a.send(&pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{})
 		if r := a.untilReady(); r.err != nil || len(r.rows) != 1 {

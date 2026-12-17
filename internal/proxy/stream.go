@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/classify"
@@ -24,7 +23,7 @@ import (
 // own, which this stream doesn't wait for.
 func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (done bool, err error) {
 	primary := s.cfg.Primary
-	w := s.batchWork(st, b)
+	class, _ := st.classifyBatch(b)
 
 	newlyHeld := st.held == nil
 	if newlyHeld {
@@ -35,8 +34,16 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		st.held, st.heldAddr = conn, primary
 	}
 	if !st.txPooling {
-		s.recordFlushDecision(newlyHeld, w.class, st.heldAddr)
+		s.recordFlushDecision(newlyHeld, class, st.heldAddr)
 	}
+
+	// Messages are rewritten as they're forwarded, so statements the backend
+	// lacks are replayed right before the message that needs them.
+	rw := s.newRewriter(st, st.held, false)
+	rw.classify = b.classifier()
+	eachMessage(b.raw, rw.msg)
+	payload := rw.finish(newlyHeld)
+	rw.commit()
 
 	conn := st.held.NetConn()
 	start := time.Now()
@@ -54,12 +61,12 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 	copying := make(chan struct{}) // closed when the backend goes into COPY
 	beDone := make(chan struct{})  // closed when the relay after COPY returns
 	go func() {
-		info, err := relayResponses(s.client, conn, 1, w.swallowParse)
+		info, err := relayResponses(s.client, conn, rw.tr, false)
 		if info.copyIn {
 			close(copying)
 			defer close(beDone)
-			_ = protocol.Relay(s.client, conn, s.trackBackend)
-			_ = s.client.Close()
+			defer s.unblock(conn)
+			_, _ = relayResponses(s.client, conn, rw.tr, true)
 			return
 		}
 		if err != nil {
@@ -86,43 +93,42 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 
 	// The relay is already running, so this write can't deadlock against a
 	// backend that is waiting for its output to be read.
-	if _, err := conn.Write(w.payload); err != nil {
+	if _, err := conn.Write(payload); err != nil {
 		return abandon()
 	}
 
 	pinNow := ""
 	for synced := false; !synced && pinNow == ""; {
-		n, err := nextBodyLen(s.in)
+		hdr, err := s.in.Peek(1)
 		if err != nil {
 			return abandon()
 		}
-		if n > maxBufferedMessage {
-			// Too big to inspect: pass it straight through and pin afterwards.
-			b.unroutable = "message too large to inspect"
-			if _, err := io.CopyN(conn, s.in, int64(5+n)); err != nil {
-				return abandon()
-			}
-			continue
-		}
-		msgType, full, err := readMessage(s.in)
-		if err != nil {
-			return abandon()
-		}
-		if msgType == protocol.MsgTerminate {
+		if hdr[0] == protocol.MsgTerminate {
 			// Close the batch so the backend comes back to ReadyForQuery, and
 			// treat it as the clean exit it is.
-			full = []byte{protocol.MsgSync, 0, 0, 0, 4}
+			if _, err := s.in.Discard(5); err != nil {
+				return abandon()
+			}
 			st.terminated = true
+			rw.msg(protocol.MsgSync, []byte{protocol.MsgSync, 0, 0, 0, 4})
+			if _, err := conn.Write(rw.take()); err != nil {
+				return abandon()
+			}
+			break
 		}
-		b.add(msgType, full)
-		if _, err := conn.Write(full); err != nil {
+		msgType, full, err := rw.forward(conn, s.in)
+		if err != nil {
 			return abandon()
+		}
+		if full == nil {
+			// Too big to inspect: it went straight through. Pin afterwards.
+			b.unroutable = "message too large to inspect"
+		} else {
+			b.add(msgType, full)
 		}
 		switch msgType {
 		case protocol.MsgQuery, protocol.MsgFunctionCall:
 			pinNow = "simple query or function call before Sync"
-		case protocol.MsgTerminate:
-			synced = true
 		default:
 			synced = msgType == protocol.MsgSync
 		}
@@ -133,7 +139,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		// relayClient watches ctx from here, and discards the backend if the
 		// deadline already fired.
 		stop()
-		return s.pinStream(ctx, st, beDone, "COPY")
+		return s.pinStream(ctx, st, rw, beDone, "COPY")
 	case r := <-replied:
 		if !stop() {
 			st.discard(s)
@@ -153,14 +159,11 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 			// That was the Query's or FunctionCall's ReadyForQuery. The batch is
 			// still open on the backend, so stay on it for good.
 			s.log.Debug("pinning session to its backend", "reason", pinNow, "backend", st.heldAddr)
-			clean := s.relayPooled(ctx, st.held, nil, false)
-			s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
-			st.drop()
+			s.pin(ctx, st, rw, nil)
 			return true, nil
 		}
-		// Classify everything the batch turned out to hold. A named statement
-		// or anything else routing can't follow now lives on this backend, so
-		// the session pins to it.
+		// Classify everything the batch turned out to hold. Anything routing
+		// can't follow now lives on this backend, so the session pins to it.
 		class, breaks := st.classifyBatch(b)
 		if b.unroutable != "" {
 			s.log.Debug("pinning session to its backend", "reason", b.unroutable, "backend", st.heldAddr)
@@ -169,19 +172,15 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		if class == classify.Write && b.executes && st.heldAddr == primary {
 			st.wroteThisTx = true
 		}
-		if s.settle(ctx, st, r.info.status, breaks) {
-			return true, nil
-		}
-		st.noteUnnamed(b, r.info)
-		return false, nil
+		return s.settle(ctx, st, r.info.status, breaks, rw), nil
 	}
 }
 
 // pinStream hands a stream whose backend relay has gone continuous over to the
 // continuous client relay, pinning the session to the backend for good.
-func (s *session) pinStream(ctx context.Context, st *routeState, beDone <-chan struct{}, reason string) (bool, error) {
+func (s *session) pinStream(ctx context.Context, st *routeState, rw *rewriter, beDone <-chan struct{}, reason string) (bool, error) {
 	s.log.Debug("pinning session to its backend", "reason", reason, "backend", st.heldAddr)
-	clean := s.relayClient(ctx, st.held.NetConn(), beDone, nil)
+	clean := s.relayRewritten(ctx, st.held, rw, nil, beDone)
 	s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
 	st.drop()
 	return true, nil
