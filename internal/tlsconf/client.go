@@ -32,7 +32,8 @@ type ClientSettings struct {
 	// Mode is one of the Mode constants. Empty means ModePrefer.
 	Mode string
 	// RootCertFile is a PEM bundle of the CAs a backend cert must chain to.
-	// Only verify-ca and verify-full use it. Empty means the system pool.
+	// Only verify-ca and verify-full use it. verify-ca needs it; verify-full
+	// falls back to the system pool without it.
 	RootCertFile string
 	// CertFile and KeyFile are a client cert and key to present to the
 	// backend, for clientcert=verify-ca or cert auth in pg_hba. Optional.
@@ -106,7 +107,15 @@ func BuildClientConfig(set ClientSettings) (*ClientConfig, error) {
 		if set.RootCertFile != "" {
 			return nil, fmt.Errorf("tls: mode %q doesn't check the server certificate, so root_cert_file would do nothing; use %q to check it against that CA", mode, ModeVerifyCA)
 		}
-	case ModeVerifyCA, ModeVerifyFull:
+	case ModeVerifyCA:
+		// verify-ca checks no name, so whoever can get a cert from any CA in
+		// the pool passes. Against the system pool that's anyone with a
+		// domain. PostgreSQL 16 refuses sslrootcert=system below verify-full
+		// for the same reason.
+		if set.RootCertFile == "" {
+			return nil, errors.New("tls: mode \"verify-ca\" needs root_cert_file: without a host name check, the system CA pool would accept any publicly trusted cert for any domain; set root_cert_file to the CA that signs your database certs, or use \"verify-full\"")
+		}
+	case ModeVerifyFull:
 	default:
 		return nil, fmt.Errorf("tls: mode must be %q, %q, %q, %q or %q, got %q",
 			ModeDisable, ModePrefer, ModeRequire, ModeVerifyCA, ModeVerifyFull, mode)
@@ -137,6 +146,8 @@ func BuildClientConfig(set ClientSettings) (*ClientConfig, error) {
 		if set.RootCertFile != "" {
 			roots, err = LoadCAPool(set.RootCertFile)
 		} else {
+			// Only verify-full gets here: it checks the name, so the system
+			// pool is safe to use.
 			roots, err = x509.SystemCertPool()
 			if err != nil {
 				err = fmt.Errorf("tls: no root_cert_file given and the system CA pool didn't load: %w", err)

@@ -75,6 +75,7 @@ func TestLoad_BackendTLSErrors(t *testing.T) {
 		name, primary, section, want string
 	}{
 		{"bad mode", "db:5432", `{"mode": "allow"}`, "backend_tls"},
+		{"verify-ca without a CA", "db:5432", `{"mode": "verify-ca"}`, "needs root_cert_file"},
 		{"missing CA", "db:5432", fmt.Sprintf(`{"mode": "verify-ca", "root_cert_file": %q}`, filepath.Join(dir, "nope")), "read CA file"},
 		{"mismatched key", "db:5432", fmt.Sprintf(`{"cert_file": %q, "key_file": %q}`, certFile, otherKey), "load key pair"},
 		{"CA in require", "db:5432", fmt.Sprintf(`{"mode": "require", "root_cert_file": %q}`, caFile), "verify-ca"},

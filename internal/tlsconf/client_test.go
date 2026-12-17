@@ -128,6 +128,7 @@ func TestBuildClientConfig_Errors(t *testing.T) {
 		{"unknown mode", ClientSettings{Mode: "allow"}, "mode must be"},
 		{"disable with a CA", ClientSettings{Mode: ModeDisable, RootCertFile: caFile}, "do nothing"},
 		{"disable with a server name", ClientSettings{Mode: ModeDisable, ServerName: "x"}, "do nothing"},
+		{"verify-ca with the system pool", ClientSettings{Mode: ModeVerifyCA}, "needs root_cert_file"},
 		{"prefer with a CA", ClientSettings{Mode: ModePrefer, RootCertFile: caFile}, "verify-ca"},
 		{"require with a CA", ClientSettings{Mode: ModeRequire, RootCertFile: caFile}, "verify-ca"},
 		{"cert without key", ClientSettings{Mode: ModeRequire, CertFile: certFile}, "go together"},

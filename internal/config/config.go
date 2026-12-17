@@ -94,7 +94,7 @@ type BackendTLS struct {
 	// man in the middle.
 	Mode string `json:"mode"`
 	// RootCertFile is a PEM bundle of the CAs backend certs must chain to.
-	// verify-ca and verify-full use the system pool when it's empty.
+	// verify-ca requires it; verify-full uses the system pool when it's empty.
 	RootCertFile string `json:"root_cert_file"`
 	// CertFile and KeyFile are a client cert and key pgpilot presents to the
 	// backend, for pg_hba cert auth or clientcert=verify-*. Optional.

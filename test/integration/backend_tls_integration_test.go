@@ -185,7 +185,7 @@ func TestBackendTLS_VerifyModesAgainstTheCluster(t *testing.T) {
 		t.Errorf("verify-ca should ignore the name: %v", err)
 	}
 	// The cluster's CA isn't in the system pool.
-	if err := dial(tlsconf.ClientSettings{Mode: tlsconf.ModeVerifyCA}, primaryHostPort); err == nil {
-		t.Error("verify-ca against the system pool accepted the test CA")
+	if err := dial(tlsconf.ClientSettings{Mode: tlsconf.ModeVerifyFull}, primaryHostPort); err == nil {
+		t.Error("verify-full against the system pool accepted the test CA")
 	}
 }
