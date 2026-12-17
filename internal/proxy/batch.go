@@ -9,7 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
-	"github.com/sachhg/pgpilot/internal/classify"
 	"github.com/sachhg/pgpilot/internal/protocol"
 )
 
@@ -35,9 +34,8 @@ type batch struct {
 	syncs int  // Sync messages seen; each one gets its own ReadyForQuery
 	flush bool // hit a Flush before any Sync: the client wants output now
 
-	sqls    []string // SQL of each Parse, named or not, in order
-	classes []classify.Class
-	breaks  []bool // whether each Parse's statement leaves session state
+	sqls  []string  // SQL of each Parse, named or not, in order
+	infos []sqlInfo // what each one does, once classifyBatch has looked
 	// parsedNames are the named statements the batch parses; refs are the
 	// ones it binds or describes, which may come from an earlier batch.
 	parsedNames []string
@@ -280,13 +278,13 @@ func eachMessage(raw []byte, fn func(msgType byte, full []byte)) {
 
 // classifier hands out b's classification of each Parse in order, so the
 // rewriter doesn't parse the SQL a second time.
-func (b *batch) classifier() func(sql string) (classify.Class, bool) {
+func (b *batch) classifier() func(sql string) sqlInfo {
 	i := 0
-	return func(sql string) (classify.Class, bool) {
-		if i < len(b.sqls) && i < len(b.classes) && b.sqls[i] == sql {
+	return func(sql string) sqlInfo {
+		if i < len(b.sqls) && i < len(b.infos) && b.sqls[i] == sql {
 			i++
-			return b.classes[i-1], b.breaks[i-1]
+			return b.infos[i-1]
 		}
-		return classifySQL(sql)
+		return analyzeSQL(sql)
 	}
 }

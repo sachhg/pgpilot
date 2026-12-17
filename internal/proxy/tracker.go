@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -40,9 +41,19 @@ type sent struct {
 	// that names server gets client instead.
 	server, client string
 	// stale runs when the server answers the message with an error that says
-	// the statement it named is gone or out of date (26000, 0A000), so the
+	// the statement it named is gone (26000) or out of date (0A000), so the
 	// connection's cache stops handing it out.
-	stale func()
+	stale func(code string)
+
+	// shape, on a Describe, gets the result column types the server
+	// described: none for NoData, nil if the description couldn't be read.
+	shape func([]uint32)
+	// gate is the gate a Describe's shape check holds, released with
+	// gateAborted if the relay ends before the check is answered.
+	gate *gate
+	// errorAs replaces a syntax error answering the message: the refusal
+	// sent at a gate.
+	errorAs *pgproto3.ErrorResponse
 
 	erred bool // a simple Query or FunctionCall that has seen an error
 }
@@ -55,6 +66,7 @@ const (
 	drop              // answers an injected message
 	parseDone         // a stand-in's CloseComplete, sent as ParseComplete
 	errorBody         // an ErrorResponse: the relay reads it and calls failure
+	rowDesc           // a RowDescription someone wants: the relay reads it and calls described
 )
 
 // tracker matches a backend's replies to the messages pgpilot sent it. Every
@@ -79,9 +91,20 @@ func newTracker() *tracker { return &tracker{} }
 
 // push records a message about to be written to the backend.
 func (t *tracker) push(m ...*sent) {
+	var calls []func()
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	defer func() {
+		t.mu.Unlock()
+		for _, f := range calls {
+			f()
+		}
+	}()
 	for _, one := range m {
+		if one.gate != nil && t.skipping && !t.syncQueued() {
+			// The server is skipping to the next Sync, which comes after
+			// this: the check won't be answered, so don't wait for it.
+			calls = append(calls, skipCheck(one))
+		}
 		if t.copying {
 			switch one.typ {
 			case protocol.MsgSync:
@@ -93,6 +116,27 @@ func (t *tracker) push(m ...*sent) {
 		}
 		t.q = append(t.q, one)
 	}
+}
+
+// syncQueued reports whether a Sync is waiting for its reply.
+func (t *tracker) syncQueued() bool {
+	for _, m := range t.q {
+		if m.typ == protocol.MsgSync {
+			return true
+		}
+	}
+	return false
+}
+
+// skipCheck returns what tells a shape check's gate that the server will
+// skip it, and makes sure it's told only once.
+func skipCheck(m *sent) func() {
+	f := m.failed
+	m.failed = nil
+	if f == nil {
+		return func() {}
+	}
+	return func() { f(true) }
 }
 
 // pushFront records messages that go out ahead of everything pushed so far.
@@ -172,16 +216,31 @@ func (t *tracker) replyLocked(msgType byte, calls *[]func()) (verdict, error) {
 		if err := expect(protocol.MsgDescribe); err != nil {
 			return forward, err
 		}
+		if front.injected {
+			return drop, nil
+		}
 	case protocol.MsgRowDescription:
 		// Also part of a simple query's reply, which ends at ReadyForQuery.
 		if front.typ == protocol.MsgDescribe {
+			if front.shape != nil {
+				return rowDesc, nil
+			}
 			t.complete(calls)
+			if front.injected {
+				return drop, nil
+			}
 		}
 	case msgNoData:
 		if err := expect(protocol.MsgDescribe); err != nil {
 			return forward, err
 		}
 		t.complete(calls)
+		if f := front.shape; f != nil {
+			*calls = append(*calls, func() { f([]uint32{}) })
+		}
+		if front.injected {
+			return drop, nil
+		}
 	case protocol.MsgCommandComplete, msgEmptyQueryResponse:
 		if front.typ == protocol.MsgExecute {
 			t.complete(calls)
@@ -197,6 +256,40 @@ func (t *tracker) replyLocked(msgType byte, calls *[]func()) (verdict, error) {
 		t.startCopy()
 	}
 	return forward, nil
+}
+
+// described completes the Describe a RowDescription answers, given the
+// column types in it, and says what to do with the message.
+func (t *tracker) described(types []uint32) verdict {
+	var calls []func()
+	t.mu.Lock()
+	front := t.q[0] // replyLocked checked it's a Describe with a shape
+	t.complete(&calls)
+	t.mu.Unlock()
+	for _, f := range calls {
+		f()
+	}
+	front.shape(types)
+	if front.injected {
+		return drop
+	}
+	return forward
+}
+
+// abort releases every gate still waiting on a check, once the relay has
+// ended and nothing more will be answered.
+func (t *tracker) abort() {
+	t.mu.Lock()
+	var gates []*gate
+	for _, m := range t.q {
+		if m.gate != nil {
+			gates = append(gates, m.gate)
+		}
+	}
+	t.mu.Unlock()
+	for _, g := range gates {
+		g.resolve(gateAborted)
+	}
 }
 
 // startCopy runs when the backend goes into COPY FROM STDIN. Until the
@@ -303,24 +396,45 @@ func (t *tracker) failureLocked(body []byte, calls *[]func()) ([]byte, bool) {
 			*calls = append(*calls, func() { f(false) })
 		}
 		t.skipping = true
+		// Shape checks in the rest of the unit won't be answered, and the
+		// requests held at their gates have to go on to the Sync.
+		for _, m := range t.q {
+			if m.typ == protocol.MsgSync {
+				break
+			}
+			if m.gate != nil {
+				*calls = append(*calls, skipCheck(m))
+			}
+		}
 	}
 	if front.quiet {
 		return body, true
 	}
-	if body == nil || (front.server == "" && front.stale == nil) {
+	if body == nil || (front.server == "" && front.stale == nil && front.errorAs == nil) {
 		return body, false
 	}
 	var e pgproto3.ErrorResponse
 	if err := e.Decode(body); err != nil {
 		return body, false
 	}
+	if front.errorAs != nil {
+		if e.Code != "42601" {
+			return body, false // an aborted transaction, say: that comes first
+		}
+		out, err := front.errorAs.Encode(nil)
+		if err != nil {
+			return body, false
+		}
+		return out[5:], false
+	}
 	switch e.Code {
 	case "26000", "0A000":
 		// 26000: the statement isn't there. 0A000: "cached plan must not
 		// change result type", the table changed under it. Either way the
 		// client will prepare it again, and that has to be a real Parse.
-		if front.stale != nil {
-			*calls = append(*calls, front.stale)
+		if f := front.stale; f != nil {
+			code := e.Code
+			*calls = append(*calls, func() { f(code) })
 		}
 	case "42P05", "08P01":
 		// A duplicate name, or the wrong number of parameters for it.
@@ -358,6 +472,34 @@ const (
 // maxErrorBody bounds an ErrorResponse the relay buffers to rename statements
 // in. Anything bigger streams through as is.
 const maxErrorBody = 64 << 10
+
+// maxRowDesc bounds a RowDescription the relay buffers to read column types
+// from. Postgres allows at most 1664 columns, so it's never reached.
+const maxRowDesc = 1 << 20
+
+// rowTypes returns the column type OIDs in a RowDescription body.
+func rowTypes(body []byte) []uint32 {
+	if len(body) < 2 {
+		return nil
+	}
+	n := int(binary.BigEndian.Uint16(body))
+	types := make([]uint32, 0, n)
+	off := 2
+	for range n {
+		end := bytes.IndexByte(body[off:], 0)
+		if end < 0 {
+			return nil
+		}
+		off += end + 1
+		// table OID, column number, type OID, size, modifier, format
+		if len(body) < off+18 {
+			return nil
+		}
+		types = append(types, binary.BigEndian.Uint32(body[off+6:off+10]))
+		off += 18
+	}
+	return types
+}
 
 // replyInfo sums up a relayed reply.
 type replyInfo struct {
@@ -425,6 +567,27 @@ func relayResponses(dst io.Writer, src io.Reader, tr *tracker, continuous bool) 
 				continue
 			}
 			binary.BigEndian.PutUint32(header[1:5], uint32(len(body)+4)) //nolint:gosec // G115: at most maxErrorBody plus a name
+			if _, err := dst.Write(append(header[:], body...)); err != nil {
+				return info, err
+			}
+			continue
+		case rowDesc:
+			if bodyLen > maxRowDesc {
+				if tr.described(nil) == drop {
+					if _, err := io.CopyN(io.Discard, src, bodyLen); err != nil {
+						return info, err
+					}
+					continue
+				}
+				break // stream it as it is
+			}
+			body := make([]byte, bodyLen)
+			if _, err := io.ReadFull(src, body); err != nil {
+				return info, err
+			}
+			if tr.described(rowTypes(body)) == drop {
+				continue
+			}
 			if _, err := dst.Write(append(header[:], body...)); err != nil {
 				return info, err
 			}

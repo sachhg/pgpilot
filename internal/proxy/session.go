@@ -255,13 +255,14 @@ func (s *session) relayPooled(ctx context.Context, be *backend.Conn) (clean bool
 // backend lacks, and replies go through rw's tracker. pending goes out first.
 // If beDone is nil it starts the reply relay itself; otherwise one is already
 // running (a stream that went into COPY) and closes beDone when it returns.
-func (s *session) relayRewritten(ctx context.Context, be *backend.Conn, rw *rewriter, pending []byte, beDone <-chan struct{}) (clean bool) {
+func (s *session) relayRewritten(ctx context.Context, be *backend.Conn, rw *rewriter, pending []segment, beDone <-chan struct{}) (clean bool) {
 	backendConn := be.NetConn()
 	if beDone == nil {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			defer s.unblock(backendConn)
+			defer rw.tr.abort()
 			_, _ = relayResponses(s.client, backendConn, rw.tr, true)
 		}()
 		beDone = done
@@ -283,7 +284,7 @@ func (s *session) unblock(backendConn net.Conn) {
 // the client and closes beDone when it returns. With rw set, client messages
 // are rewritten on the way. It reports whether the backend is clean enough to
 // reuse.
-func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}, pending []byte, rw *rewriter) (clean bool) {
+func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone <-chan struct{}, pending []segment, rw *rewriter) (clean bool) {
 	// On server shutdown, close the client and interrupt the backend so both
 	// relay directions unwind, including a write stuck on a backend that
 	// isn't reading. If that fires, the backend is never reused.
@@ -294,7 +295,7 @@ func (s *session) relayClient(ctx context.Context, backendConn net.Conn, beDone 
 
 	terminated, feErr := false, error(nil)
 	if len(pending) > 0 {
-		_, feErr = backendConn.Write(pending)
+		feErr = writeSegments(backendConn, pending)
 	}
 	if feErr == nil {
 		if rw != nil {
@@ -430,6 +431,14 @@ func head(payload []byte) []byte {
 	return payload[:min(len(payload), headBytes)]
 }
 
+// headOf is head of a request in segments: it never goes past a gate.
+func headOf(segs []segment) []byte {
+	if len(segs) == 0 {
+		return nil
+	}
+	return head(segs[0].data)
+}
+
 // dispatchRead acquires a backend for a fresh read and writes the head of the
 // request to it, failing over across eligible replicas and then the primary
 // when a backend cannot be acquired or that write fails before any response
@@ -450,7 +459,7 @@ func (s *session) dispatchRead(ctx context.Context, user, database string, build
 			// The request depends on what the connection already has, so it's
 			// rebuilt for each one tried.
 			rw = build(conn, true)
-			_, werr := conn.NetConn().Write(head(rw.out))
+			_, werr := conn.NetConn().Write(headOf(rw.payload))
 			if werr == nil {
 				if routed {
 					return conn, target, target, fingerprint, rw, true

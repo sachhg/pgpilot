@@ -13,7 +13,6 @@ import (
 	pg "github.com/pganalyze/pg_query_go/v6"
 
 	"github.com/sachhg/pgpilot/internal/backend"
-	"github.com/sachhg/pgpilot/internal/classify"
 	"github.com/sachhg/pgpilot/internal/pgtree"
 	"github.com/sachhg/pgpilot/internal/protocol"
 )
@@ -25,12 +24,17 @@ const noneName = backend.StatementPrefix + "none"
 
 // namedStmt is a named prepared statement as a client parsed it.
 type namedStmt struct {
-	sql    string
-	oids   []uint32
-	key    backend.StatementKey
-	class  classify.Class
-	breaks bool
-	fx     *effects // what running it does to prepared statements, if anything
+	sql  string
+	oids []uint32
+	key  backend.StatementKey
+	info sqlInfo
+	fx   *effects // what running it does to prepared statements, if anything
+	// standIn is set when the client's Parse was answered by a stand-in,
+	// with a statement already on the connection. If that turns out stale,
+	// the client's name is forgotten, so its next Parse is a real one.
+	standIn bool
+	// shape is what the client last saw described for it.
+	shape shapeOf
 }
 
 // unnamedStmt is the unnamed prepared statement as the client last parsed it.
@@ -39,11 +43,11 @@ type namedStmt struct {
 // unnamed statement. So routing keeps the Parse and replays it in front of any
 // batch that uses the statement on a backend that doesn't have it.
 type unnamedStmt struct {
-	parse  []byte // the client's Parse message, replayed as is
-	sql    string
-	class  classify.Class
-	breaks bool
-	fx     *effects
+	parse []byte // the client's Parse message, replayed as is
+	sql   string
+	info  sqlInfo
+	fx    *effects
+	shape shapeOf
 	// on is the connection that has the statement right now, nil once that
 	// connection goes back to the pool.
 	on *backend.Conn
@@ -230,26 +234,39 @@ type rewriter struct {
 	tr    *tracker
 	named bool // named statements are routed (max_prepared_statements > 0)
 	limit int  // max_prepared_statements
-	// classify says where a statement may run and whether it leaves session
-	// state behind.
-	classify func(sql string) (classify.Class, bool)
+	// classify says what a statement does (see sqlInfo).
+	classify func(sql string) sqlInfo
 
 	// shared is set when the session started this request idle and unpinned.
 	// ran is set once something that can change the session's context (an
 	// Execute, a Query, a FunctionCall) has gone out.
 	shared bool
 	ran    bool
+	// noShared is set when the session's context is its own: it pinned, or
+	// its transaction ran SET LOCAL or the like. Shared statements, parsed
+	// in some other context, are off limits then, and everything is private.
+	// ctxLater is set when something in this request changes the context,
+	// which makes everything after the first Execute or Query private too.
+	noShared bool
+	ctxLater bool
 
 	// hoist puts the statements a unit needs at the start of the unit rather
 	// than right before the message that needs them. Only a batch built whole
 	// can do that. A replay at the start of a unit can't be skipped because of
 	// an error earlier in it.
 	hoist bool
-	out   []byte
+	out   segs
 	unit  []byte  // hoist: the unit being built
 	unitQ []*sent //
-	pre   []byte  // hoist: what goes in front of it
+	pre   segs    // hoist: what goes in front of it
 	preQ  []*sent //
+	// preGate is the gate at the end of pre that the unit's shape checks
+	// hold, when hoisting.
+	preGate *gate
+	// checked are this unit's shape checks so far, by server name.
+	checked map[string][]uint32
+	// payload is the finished request, for whoever sends it.
+	payload []segment
 
 	// unitKeys are shared statements on conn for the rest of this unit:
 	// replayed, or parsed by the client, since the last Sync. If one of them
@@ -279,6 +296,9 @@ type rewriter struct {
 	// under the client's names before its Bind and closed after its Execute.
 	portalFx   map[string]*effects
 	portalWrap map[string][]around
+	// portals are the statements portals bound here came from, so a
+	// Describe of a portal records what the client saw for its statement.
+	portals map[string]boundPortal
 
 	// overlay holds the client's Parses (and Closes, as nil) not committed to
 	// the session yet.
@@ -293,14 +313,19 @@ func (s *session) newRewriter(st *routeState, conn *backend.Conn, hoist bool) *r
 		tr:       newTracker(),
 		named:    st.limit > 0,
 		limit:    st.limit,
-		classify: classifySQL,
+		classify: analyzeSQL,
 		shared:   st.status != protocol.StatusInTx && st.status != protocol.StatusInFailedTx,
+		noShared: st.ctxChanged,
 		hoist:    hoist,
 	}
 }
 
 // shareable says whether a statement parsed at this point may be shared.
-func (rw *rewriter) shareable() bool { return rw.shared && !rw.ran }
+func (rw *rewriter) shareable() bool { return rw.shared && !rw.ran && rw.sharedOK() }
+
+// sharedOK says whether this point of the request may use shared
+// statements at all: not once the session's context is its own.
+func (rw *rewriter) sharedOK() bool { return !rw.noShared && (!rw.ctxLater || !rw.ran) }
 
 // lookup returns what name means to the client at this point of the request.
 func (rw *rewriter) lookup(name string) *namedStmt {
@@ -337,7 +362,7 @@ func (rw *rewriter) send(b []byte, m *sent) {
 		}
 		return
 	}
-	rw.out = append(rw.out, b...)
+	rw.out.write(b)
 	if m != nil {
 		rw.tr.push(m)
 	}
@@ -347,37 +372,127 @@ func (rw *rewriter) send(b []byte, m *sent) {
 // relies on: at the start of the unit when hoisting, otherwise right here.
 func (rw *rewriter) inject(b []byte, m *sent) {
 	if rw.hoist {
-		rw.pre = append(rw.pre, b...)
+		rw.pre.write(b)
 		rw.preQ = append(rw.preQ, m)
 		return
 	}
-	rw.out = append(rw.out, b...)
+	rw.out.write(b)
 	rw.tr.push(m)
 }
 
 // endUnit closes a unit after its Sync.
 func (rw *rewriter) endUnit() {
 	if rw.hoist {
-		rw.out = append(append(rw.out, rw.pre...), rw.unit...)
+		if g := rw.preGate; g != nil {
+			rw.pre.write(flushMsg)
+			g.seal()
+			rw.pre.gate(g)
+			rw.preQ = append(rw.preQ, gateSent())
+			rw.preGate = nil
+		}
+		rw.out.add(&rw.pre)
+		rw.out.write(rw.unit)
 		rw.tr.push(append(rw.preQ, rw.unitQ...)...)
-		rw.pre, rw.unit, rw.preQ, rw.unitQ = nil, nil, nil, nil
+		rw.unit, rw.preQ, rw.unitQ = nil, nil, nil
 	}
 	clear(rw.unitKeys)
 	clear(rw.unitPrivate)
+	clear(rw.checked)
+}
+
+var flushMsg = encode(nil, &pgproto3.Flush{})
+
+// checkShape makes the request wait, before anything that needs server, for
+// the server to describe server's result columns, and refuses what follows
+// with 0A000 unless they're want. Postgres refuses a prepared statement whose
+// result type changed under it the same way. When hoisting, every check in a
+// unit shares one gate at the end of its pre-block.
+func (rw *rewriter) checkShape(server string, want []uint32, record func([]uint32), base *sent) {
+	if rw.checked == nil {
+		rw.checked = make(map[string][]uint32)
+	}
+	rw.checked[server] = want
+	g := rw.openGate()
+	g.expect()
+	rw.inject(encode(nil, &pgproto3.Describe{ObjectType: 'S', Name: server}), &sent{
+		typ: protocol.MsgDescribe, stmt: true, injected: true, gate: g,
+		server: base.server, client: base.client, stale: base.stale,
+		shape: func(got []uint32) {
+			if got != nil && record != nil {
+				record(got)
+			}
+			if got == nil || sameShape(want, got) {
+				g.report(gateOK)
+			} else {
+				g.report(gateStale)
+			}
+		},
+		// Skipped after an error, or stale itself, which the client hears.
+		failed: func(bool) { g.report(gateSkipped) },
+	})
+	rw.closeGate(g)
+}
+
+// refuseShape refuses what follows with 0A000 straight away: the statement
+// it would use is known not to return what the client saw.
+func (rw *rewriter) refuseShape() {
+	g := rw.openGate()
+	g.refuse()
+	rw.closeGate(g)
+}
+
+func (rw *rewriter) openGate() *gate {
+	if rw.hoist {
+		if rw.preGate == nil {
+			rw.preGate = newGate()
+		}
+		return rw.preGate
+	}
+	return newGate()
+}
+
+// closeGate places g, unless it waits for the end of the pre-block.
+func (rw *rewriter) closeGate(g *gate) {
+	if rw.hoist {
+		return
+	}
+	rw.out.write(flushMsg)
+	g.seal()
+	rw.out.gate(g)
+	rw.tr.push(gateSent())
+}
+
+// verifyShape makes sure server, the statement a client name resolved to,
+// returns what the client last saw described for it, if it saw anything.
+func (rw *rewriter) verifyShape(st *namedStmt, server string, base *sent) {
+	want := st.shape.get()
+	if want == nil {
+		return
+	}
+	if got, ok := rw.cache.Shape(st.key, server); ok {
+		if !sameShape(want, got) {
+			rw.refuseShape()
+		}
+		return
+	}
+	if got, ok := rw.checked[server]; ok && sameShape(want, got) {
+		return
+	}
+	cache, k := rw.cache, st.key
+	rw.checkShape(server, want, func(got []uint32) { cache.SetShape(k, server, got) }, base)
 }
 
 // finish returns the bytes built so far, ready to send. On a connection that
 // was just acquired, and so isn't in a transaction, it first closes the
 // least recently used statements that put it over the limit, so nothing a
 // transaction's open portal came from goes away.
-func (rw *rewriter) finish(idle bool) []byte {
-	if rw.hoist && (len(rw.unit) > 0 || len(rw.pre) > 0) {
+func (rw *rewriter) finish(idle bool) []segment {
+	if rw.hoist && (len(rw.unit) > 0 || !rw.pre.empty() || rw.preGate != nil) {
 		// A request that doesn't end in Sync (a Flush batch, or one that
 		// pins): close what's open.
 		rw.endUnit()
 	}
-	out := rw.out
-	rw.out = nil
+	out := rw.out.take()
 	if idle && rw.named {
 		evicted := rw.cache.Evict(max(rw.limit-rw.fresh, 0), func(k backend.StatementKey) bool { return rw.used[k] })
 		if len(evicted) > 0 {
@@ -388,7 +503,7 @@ func (rw *rewriter) finish(idle bool) []byte {
 				ms = append(ms, &sent{typ: protocol.MsgClose, injected: true})
 			}
 			rw.tr.pushFront(ms...)
-			out = append(pre, out...)
+			out = append([]segment{{data: pre}}, out...)
 		}
 	}
 	return out
@@ -443,8 +558,8 @@ func (rw *rewriter) parse(full []byte) {
 		}
 	}
 	if m.Name == "" {
-		class, breaks := rw.classify(m.Query)
-		u := &unnamedStmt{parse: full, sql: m.Query, class: class, breaks: breaks, fx: fx}
+		u := &unnamedStmt{parse: full, sql: m.Query, info: rw.classify(m.Query), fx: fx}
+		rw.ctxLater = rw.ctxLater || u.info.setsCtx
 		rw.unnamedSet, rw.curUnnamed = true, u
 		conn, ss := rw.conn, rw.ss
 		rw.send(full, &sent{
@@ -463,15 +578,15 @@ func (rw *rewriter) parse(full []byte) {
 		return
 	}
 
-	class, breaks := rw.classify(m.Query)
-	st := &namedStmt{sql: m.Query, oids: m.ParameterOIDs, key: backend.KeyFor(m.Query, m.ParameterOIDs), class: class, breaks: breaks, fx: fx}
+	st := &namedStmt{sql: m.Query, oids: m.ParameterOIDs, key: backend.KeyFor(m.Query, m.ParameterOIDs), info: rw.classify(m.Query), fx: fx}
+	rw.ctxLater = rw.ctxLater || st.info.setsCtx
 	cache, ss, conn, name := rw.cache, rw.ss, rw.conn, m.Name
 
 	if prev := rw.lookup(name); prev != nil {
 		// The client reused a name it hasn't closed. Its Parse goes out under
 		// the server's name for the statement it already has, so the server
 		// refuses it with the error the client would get without pgpilot.
-		server := rw.resolve(prev)
+		server := rw.resolve(prev, name, nil)
 		rw.send(encode(nil, &pgproto3.Parse{Name: server, Query: m.Query, ParameterOIDs: m.ParameterOIDs}), &sent{
 			typ: protocol.MsgParse, server: server, client: name,
 			// It went through, so the server didn't have prev under that
@@ -509,6 +624,7 @@ func (rw *rewriter) parse(full []byte) {
 		// of a name that doesn't exist completes without doing anything, at
 		// exactly this point in the reply stream.
 		rw.parsedBy[st] = server
+		st.standIn = true
 		rw.send(encode(nil, &pgproto3.Close{ObjectType: 'S', Name: noneName}), &sent{typ: protocol.MsgClose, standIn: true, failed: undo})
 		return
 	}
@@ -537,6 +653,7 @@ func (rw *rewriter) bind(full []byte) {
 	if stmt == "" {
 		rw.needUnnamed()
 		rw.notePortal(portal, rw.unnamedFx())
+		rw.bound(portal, rw.unnamedNow(), nil, "")
 		rw.send(full, &sent{typ: protocol.MsgBind})
 		return
 	}
@@ -544,10 +661,60 @@ func (rw *rewriter) bind(full []byte) {
 	server, st := rw.statement(stmt, m)
 	if st != nil {
 		rw.notePortal(portal, st.fx)
+		rw.bound(portal, &st.shape, st, server)
 	} else {
 		rw.notePortal(portal, nil)
+		rw.bound(portal, nil, nil, "")
 	}
 	rw.send(renameAt(full, next, stmt, server), m)
+}
+
+// boundPortal is the statement a portal was bound from.
+type boundPortal struct {
+	shape  *shapeOf   // what the client saw for it
+	st     *namedStmt // nil for the unnamed statement
+	server string
+}
+
+// bound records where portal came from; shape nil means nowhere pgpilot
+// knows.
+func (rw *rewriter) bound(portal string, shape *shapeOf, st *namedStmt, server string) {
+	if shape == nil {
+		delete(rw.portals, portal)
+		return
+	}
+	if rw.portals == nil {
+		rw.portals = make(map[string]boundPortal)
+	}
+	rw.portals[portal] = boundPortal{shape, st, server}
+}
+
+// unnamedNow returns the shape of the unnamed statement a Bind or Describe
+// here would use, if there is one.
+func (rw *rewriter) unnamedNow() *shapeOf {
+	if rw.curUnnamed != nil {
+		return &rw.curUnnamed.shape
+	}
+	if rw.unnamedSet {
+		return nil
+	}
+	if u, _ := rw.ss.getUnnamed(); u != nil {
+		return &u.shape
+	}
+	return nil
+}
+
+// recordShape returns what a Describe's reply does: it records the result
+// columns as what the client saw for the statement, and on conn's copy of
+// it, if that's shared.
+func (rw *rewriter) recordShape(shape *shapeOf, st *namedStmt, server string) func([]uint32) {
+	cache := rw.cache
+	return func(types []uint32) {
+		shape.set(types)
+		if st != nil && types != nil {
+			cache.SetShape(st.key, server, types)
+		}
+	}
 }
 
 // notePortal records what running portal will do to prepared statements,
@@ -596,19 +763,22 @@ func (rw *rewriter) closeWrapped(portal string) {
 
 // bindHead handles a Bind too big to buffer, from its names: it returns what
 // has to go out first and the name to send in its place.
-func (rw *rewriter) bindHead(portal, stmt string) (prefix []byte, server string) {
+func (rw *rewriter) bindHead(portal, stmt string) (prefix []segment, server string) {
 	server = stmt
 	m := &sent{typ: protocol.MsgBind}
 	if stmt == "" {
 		rw.needUnnamed()
 		rw.notePortal(portal, rw.unnamedFx())
+		rw.bound(portal, rw.unnamedNow(), nil, "")
 	} else {
 		var st *namedStmt
 		server, st = rw.statement(stmt, m)
 		if st != nil {
 			rw.notePortal(portal, st.fx)
+			rw.bound(portal, &st.shape, st, server)
 		} else {
 			rw.notePortal(portal, nil)
+			rw.bound(portal, nil, nil, "")
 		}
 	}
 	rw.send(nil, m)
@@ -623,14 +793,27 @@ func (rw *rewriter) describe(full []byte) {
 	isStmt := full[5] == 'S'
 	name, _, ok := cstringAt(full, 6)
 	switch {
-	case !ok || !isStmt:
+	case !ok:
 		rw.send(full, &sent{typ: protocol.MsgDescribe, stmt: isStmt})
+	case !isStmt:
+		m := &sent{typ: protocol.MsgDescribe}
+		if p, ok := rw.portals[name]; ok {
+			m.shape = rw.recordShape(p.shape, p.st, p.server)
+		}
+		rw.send(full, m)
 	case name == "":
 		rw.needUnnamed()
-		rw.send(full, &sent{typ: protocol.MsgDescribe, stmt: true})
+		m := &sent{typ: protocol.MsgDescribe, stmt: true}
+		if shape := rw.unnamedNow(); shape != nil {
+			m.shape = rw.recordShape(shape, nil, "")
+		}
+		rw.send(full, m)
 	default:
 		m := &sent{typ: protocol.MsgDescribe, stmt: true}
-		server, _ := rw.statement(name, m)
+		server, st := rw.statement(name, m)
+		if st != nil {
+			m.shape = rw.recordShape(&st.shape, st, server)
+		}
 		rw.send(renameAt(full, 6, name, server), m)
 	}
 }
@@ -757,13 +940,7 @@ func (rw *rewriter) statement(client string, m *sent) (string, *namedStmt) {
 		return client, nil
 	}
 	if st := rw.lookup(client); st != nil {
-		server := rw.resolve(st)
-		m.server, m.client = server, client
-		cache, ss := rw.cache, rw.ss
-		m.stale = func() {
-			cache.Drop(st.key, server)
-			ss.dropPrivate(st, server)
-		}
+		server := rw.resolve(st, client, m)
 		return server, st
 	}
 	if strings.HasPrefix(client, backend.StatementPrefix) {
@@ -786,26 +963,46 @@ func (rw *rewriter) present(k backend.StatementKey) (string, bool) {
 	return rw.cache.Lookup(k)
 }
 
-// resolve returns conn's name for st, replaying st there if conn doesn't
-// have it.
-func (rw *rewriter) resolve(st *namedStmt) string {
+// resolve returns conn's name for st, the client's statement client,
+// replaying st there if conn doesn't have it, and making sure it returns
+// what the client last saw described. It fills in m so an error about the
+// statement reads right and a stale one gets dropped. With m nil there's no
+// shape check: the message is meant to fail anyway.
+func (rw *rewriter) resolve(st *namedStmt, client string, m *sent) string {
+	check := m != nil
+	if m == nil {
+		m = &sent{}
+	}
+	note := func(server string) string {
+		m.server, m.client = server, client
+		m.stale = rw.staleFunc(st, client, server)
+		return server
+	}
 	if name, ok := rw.parsedBy[st]; ok {
-		return name
+		return note(name)
 	}
 	if name, ok := rw.unitPrivate[st]; ok {
-		return name
+		return note(name)
 	}
 	if name, ok := rw.ss.getPrivate(st, rw.conn); ok {
-		return name
+		return note(name)
 	}
-	// A shared statement is fine to use in any context: Postgres parses it
-	// again if the search_path changed since, or the tables did.
-	if name, ok := rw.present(st.key); ok {
-		return name
+	// A shared statement is fine to use in the context it was parsed in, or
+	// one like it: Postgres parses it again if the search_path changed since,
+	// or the tables did. Not once the session's context is its own.
+	if rw.sharedOK() {
+		if name, ok := rw.present(st.key); ok {
+			note(name)
+			if check {
+				rw.verifyShape(st, name, m)
+			}
+			return name
+		}
 	}
 	parse := encode(nil, &pgproto3.Parse{Name: "", Query: st.sql, ParameterOIDs: st.oids})
+	var name string
 	if !rw.shareable() {
-		name := rw.cache.NewPrivateName()
+		name = rw.cache.NewPrivateName()
 		ss, conn := rw.ss, rw.conn
 		rw.inject(renameAt(parse, 5, "", name), &sent{
 			typ:      protocol.MsgParse,
@@ -816,17 +1013,42 @@ func (rw *rewriter) resolve(st *namedStmt) string {
 			rw.unitPrivate = make(map[*namedStmt]string)
 		}
 		rw.unitPrivate[st] = name
-		return name
+	} else {
+		name = rw.newName()
+		cache, k := rw.cache, st.key
+		rw.inject(renameAt(parse, 5, "", name), &sent{
+			typ:      protocol.MsgParse,
+			injected: true,
+			done:     func() { cache.Add(k, name) },
+		})
+		rw.unitKeys[k] = name
 	}
-	name := rw.newName()
-	cache, k := rw.cache, st.key
-	rw.inject(renameAt(parse, 5, "", name), &sent{
-		typ:      protocol.MsgParse,
-		injected: true,
-		done:     func() { cache.Add(k, name) },
-	})
-	rw.unitKeys[k] = name
+	note(name)
+	if want := st.shape.get(); want != nil && check {
+		// The tables may have changed since the client saw it described.
+		cache, k := rw.cache, st.key
+		rw.checkShape(name, want, func(got []uint32) { cache.SetShape(k, name, got) }, m)
+	}
 	return name
+}
+
+// staleFunc returns what to do when the server says server, conn's name for
+// the client's statement st, is gone (26000) or out of date (0A000): stop
+// handing it out, everywhere for 0A000, and if the client only got st through
+// a stand-in, forget its name too. The client never really parsed it, and
+// its next Parse of the name has to be a real one, not a 42P05.
+func (rw *rewriter) staleFunc(st *namedStmt, client, server string) func(string) {
+	cache, ss := rw.cache, rw.ss
+	return func(code string) {
+		cache.Drop(st.key, server)
+		ss.dropPrivate(st, server)
+		if code == "0A000" {
+			backend.MarkStale(st.key)
+		}
+		if st.standIn {
+			ss.undoParse(client, st)
+		}
+	}
 }
 
 // newName returns a new shared name on conn.
@@ -851,6 +1073,9 @@ func (rw *rewriter) needUnnamed() {
 	}
 	ss, conn := rw.ss, rw.conn
 	rw.inject(u.parse, &sent{typ: protocol.MsgParse, injected: true, done: func() { ss.unnamedOn(u, conn) }})
+	if want := u.shape.get(); want != nil {
+		rw.checkShape("", want, nil, &sent{})
+	}
 }
 
 // query handles a simple query. It drops the unnamed statement, as the server
@@ -898,10 +1123,8 @@ func (rw *rewriter) query(full []byte) {
 
 // take returns what's been built so far without finishing the request, for a
 // stream that forwards as it goes.
-func (rw *rewriter) take() []byte {
-	out := rw.out
-	rw.out = nil
-	return out
+func (rw *rewriter) take() []segment {
+	return rw.out.take()
 }
 
 // forward reads one client message from r and writes it to dst, rewritten.
@@ -924,8 +1147,7 @@ func (rw *rewriter) forward(dst io.Writer, r *bufio.Reader) (msgType byte, full 
 		rw.msg(msgType, full)
 		out := rw.take()
 		rw.commit()
-		_, err = dst.Write(out)
-		return msgType, full, err
+		return msgType, full, writeSegments(dst, out)
 	}
 	if msgType == protocol.MsgBind {
 		return msgType, nil, rw.forwardBigBind(dst, r, n)
@@ -964,7 +1186,7 @@ func (rw *rewriter) forwardBigBind(dst io.Writer, r *bufio.Reader, n int) error 
 	// The client's length fit in 32 bits, and a name grows it by a few bytes.
 	binary.BigEndian.PutUint32(head[1:5], uint32(4+len(portal)+1+len(server)+1+rest)) //nolint:gosec // G115: see above
 	head = append(append(append(append(head, portal...), 0), server...), 0)
-	if _, err := dst.Write(append(prefix, head...)); err != nil {
+	if err := writeSegments(dst, append(prefix, segment{data: head})); err != nil {
 		return err
 	}
 	_, err = io.CopyN(dst, r, int64(rest))

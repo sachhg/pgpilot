@@ -9,11 +9,8 @@ import (
 	"sync"
 	"time"
 
-	pg "github.com/pganalyze/pg_query_go/v6"
-
 	"github.com/sachhg/pgpilot/internal/backend"
 	"github.com/sachhg/pgpilot/internal/classify"
-	"github.com/sachhg/pgpilot/internal/detect"
 	"github.com/sachhg/pgpilot/internal/metrics"
 	"github.com/sachhg/pgpilot/internal/protocol"
 )
@@ -53,6 +50,15 @@ type routeState struct {
 	// status is the transaction status the session's last request ended in.
 	// Only a session that's idle shares prepared statements with others.
 	status protocol.TxStatus
+	// ctxChanged is set once the current transaction ran something that can
+	// change name resolution (SET LOCAL, say). Until it ends, the session
+	// uses private statements only, parsed in its own context.
+	ctxChanged bool
+	// dirty is set once the held backend ran code pgpilot can't see into (a
+	// DO block, a procedure, an unknown function), which could have prepared
+	// or deallocated statements behind its back. It's checked before the
+	// connection goes back to the pool.
+	dirty bool
 }
 
 // readFence is the fence reads are checked against: the real one, or one no
@@ -69,6 +75,16 @@ func (st *routeState) readFence() uint64 {
 // it needs no reset.
 func (st *routeState) release(s *session) {
 	st.stmts.left(st.held) // before another session can acquire it
+	if st.dirty {
+		ctx, cancel := context.WithTimeout(context.Background(), resetTimeout)
+		err := st.held.DropSQLStatements(ctx)
+		cancel()
+		if err != nil {
+			s.log.Debug("discarding backend that failed to reset its statements", "error", err)
+			st.discard(s)
+			return
+		}
+	}
 	s.manager.ReleaseAt(st.user, st.database, st.heldAddr, st.held)
 	st.drop()
 }
@@ -86,6 +102,7 @@ func (st *routeState) discard(s *session) {
 func (st *routeState) drop() {
 	st.stmts.left(st.held)
 	st.held = nil
+	st.dirty = false
 }
 
 // work is one routed request: a simple query or an extended-protocol batch.
@@ -102,6 +119,8 @@ type work struct {
 	// writes is set when the request runs a write, so its commit advances the
 	// fence.
 	writes bool
+	// setsCtx and opaque are sqlInfo's, for the request as a whole.
+	setsCtx, opaque bool
 }
 
 // serveRouting relays in routing mode. Outside a transaction, each simple query
@@ -190,12 +209,13 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 			// The server drops the unnamed statement on every simple query.
 			st.stmts.setUnnamed(nil)
 			sql := queryString(full)
-			class, breaks := classifySQL(sql)
-			w := work{class: class, sql: sql, breaks: breaks, writes: class == classify.Write,
+			info := analyzeSQL(sql)
+			w := work{class: info.class, sql: sql, breaks: info.breaks, writes: info.class == classify.Write,
+				setsCtx: info.setsCtx, opaque: info.opaque,
 				build: func(conn *backend.Conn, idle bool) *rewriter {
 					rw := s.newRewriter(st, conn, false)
 					rw.query(full)
-					rw.out = rw.finish(idle)
+					rw.payload = rw.finish(idle)
 					return rw
 				}}
 			if done, err := s.dispatch(ctx, st, w); done {
@@ -231,70 +251,42 @@ func (s *session) serveRoutes(ctx context.Context, st *routeState) error {
 	}
 }
 
-// classifySQL returns where a statement may run and whether it leaves session
-// state behind, from one parse. Session state means the session has to pin to
-// its backend, and pinning only ever happens on the primary, so a statement
-// that leaves state is routed as a write even when it only reads (SELECT
-// set_config(..., false), say). An unparseable statement is both.
-func classifySQL(sql string) (classify.Class, bool) {
-	result, err := pg.Parse(sql)
-	if err != nil {
-		return classify.Write, true
+// classifyBatch classifies b as a whole, filling in b.infos for any Parse not
+// looked at yet. The batch is a write if anything in it is: a write Parse, a
+// Bind of an earlier statement that was a write, or a reference routing can't
+// resolve (a statement or portal from before the batch that it doesn't know).
+func (st *routeState) classifyBatch(b *batch) sqlInfo {
+	for i := len(b.infos); i < len(b.sqls); i++ {
+		b.infos = append(b.infos, analyzeSQL(b.sqls[i]))
 	}
-	if _, breaks := detect.Statements(result.Stmts); breaks {
-		return classify.Write, true
-	}
-	return classify.Statements(result.Stmts), false
-}
-
-// classifyBatch classifies b as a whole, filling in b.classes and b.breaks for
-// any Parse not classified yet. The batch is a write if anything in it is: a
-// write Parse, a Bind of an earlier statement that was a write, or a reference
-// routing can't resolve (a statement or portal from before the batch that it
-// doesn't know).
-func (st *routeState) classifyBatch(b *batch) (class classify.Class, breaks bool) {
-	for i := len(b.classes); i < len(b.sqls); i++ {
-		c, br := classifySQL(b.sqls[i])
-		b.classes = append(b.classes, c)
-		b.breaks = append(b.breaks, br)
-	}
-	class = classify.Read
-	for i := range b.classes {
-		if b.classes[i] == classify.Write {
-			class = classify.Write
-		}
-		breaks = breaks || b.breaks[i]
+	info := sqlInfo{class: classify.Read}
+	for _, one := range b.infos {
+		info = info.or(one)
 	}
 	for _, name := range b.refs {
 		switch ns := st.stmts.get(name); {
 		case ns != nil:
-			if ns.class == classify.Write {
-				class = classify.Write
-			}
-			breaks = breaks || ns.breaks
+			info = info.or(ns.info)
 		case !slices.Contains(b.parsedNames, name):
-			class = classify.Write
+			info.class = classify.Write
 		}
 	}
 	if b.usesPrior {
 		if u, _ := st.stmts.getUnnamed(); u != nil {
-			if u.class == classify.Write {
-				class = classify.Write
-			}
-			breaks = breaks || u.breaks
+			info = info.or(u.info)
 		} else {
-			class = classify.Write
+			info.class = classify.Write
 		}
 	}
 	if b.usesPortal {
-		class = classify.Write
+		info.class = classify.Write
 	}
-	return class, breaks
+	return info
 }
 
 // batchWork turns a routable batch into a request.
 func (s *session) batchWork(st *routeState, b *batch) work {
-	class, breaks := st.classifyBatch(b)
+	info := st.classifyBatch(b)
 	sql := ""
 	if len(b.sqls) > 0 {
 		sql = b.sqls[0]
@@ -306,15 +298,18 @@ func (s *session) batchWork(st *routeState, b *batch) work {
 		sql = u.sql
 	}
 	return work{
-		class:  class,
-		sql:    sql,
-		breaks: breaks,
-		writes: class == classify.Write && b.executes,
+		class:   info.class,
+		sql:     sql,
+		breaks:  info.breaks,
+		setsCtx: info.setsCtx,
+		opaque:  info.opaque,
+		writes:  info.class == classify.Write && b.executes,
 		build: func(conn *backend.Conn, idle bool) *rewriter {
 			rw := s.newRewriter(st, conn, true)
 			rw.classify = b.classifier()
+			rw.ctxLater = info.setsCtx
 			eachMessage(b.raw, rw.msg)
-			rw.out = rw.finish(idle)
+			rw.payload = rw.finish(idle)
 			return rw
 		},
 	}
@@ -328,7 +323,8 @@ func (s *session) batchWork(st *routeState, b *batch) work {
 // for the rest of the session, which is what pgpilot did with every
 // extended-protocol session before batches were routed.
 func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) error {
-	if st.held == nil {
+	fresh := st.held == nil
+	if fresh {
 		conn, err := s.manager.AcquireAt(ctx, st.user, st.database, s.cfg.Primary)
 		if err != nil {
 			return s.reject("53300", "could not acquire a backend connection")
@@ -340,8 +336,12 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 	}
 	s.log.Debug("pinning session to its backend", "reason", b.unroutable, "backend", st.heldAddr)
 	rw := s.newRewriter(st, st.held, false)
+	rw.noShared = true // pinning: the session's context is its own from here
 	eachMessage(b.raw, rw.msg)
-	pending := rw.finish(false)
+	// A fresh connection gets the usual eviction, which also closes what
+	// earlier sessions left behind (orphans, client names a skipped Close
+	// missed) before this one can reach them.
+	pending := rw.finish(fresh)
 	rw.commit()
 	s.pin(ctx, st, rw, pending)
 	return nil
@@ -352,10 +352,10 @@ func (s *session) pinExtended(ctx context.Context, st *routeState, b *batch) err
 // to the pool, or discards it if the session didn't end cleanly. Statement
 // names are still rewritten, since the session's statements live under
 // pgpilot's names on the backend.
-func (s *session) pin(ctx context.Context, st *routeState, rw *rewriter, pending []byte) {
+func (s *session) pin(ctx context.Context, st *routeState, rw *rewriter, pending []segment) {
 	// From here messages go out as they arrive, and nothing is shared: the
 	// session pinned because it changed its connection's state.
-	rw.hoist, rw.shared, rw.used = false, false, nil
+	rw.hoist, rw.shared, rw.noShared, rw.used = false, false, true, nil
 	clean := s.relayRewritten(ctx, st.held, rw, pending, nil)
 	st.stmts.left(st.held)
 	s.finishBackendAt(st.user, st.database, st.heldAddr, st.held, clean)
@@ -382,7 +382,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	// and reads that fall back to the primary (no Choose happened).
 	var routedAddr, routedFP string
 	var rw *rewriter
-	var rest []byte
+	var rest []segment
 	newlyHeld := false
 	if st.held == nil {
 		newlyHeld = true
@@ -396,7 +396,7 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 			if !ok {
 				return true, s.reject("53300", "could not acquire a backend connection")
 			}
-			rest = rw.out[len(head(rw.out)):] // dispatchRead sent the head
+			rest = afterHead(rw.payload) // dispatchRead sent the head
 		} else {
 			conn, err := s.manager.AcquireAt(ctx, st.user, st.database, primary)
 			if err != nil {
@@ -407,9 +407,9 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	}
 	if rw == nil {
 		rw = w.build(st.held, newlyHeld)
-		rest = rw.out
+		rest = rw.payload
 	}
-	rw.out = nil
+	rw.payload = nil
 	rw.commit()
 	if w.writes && st.heldAddr == primary {
 		st.wroteThisTx = true
@@ -428,6 +428,8 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 	if !st.txPooling {
 		s.metrics.ObserveQueryLatency(targetLabel(st.heldAddr, primary), elapsed.Seconds())
 	}
+	st.dirty = st.dirty || w.opaque
+	st.ctxChanged = st.ctxChanged || w.setsCtx
 	if err != nil {
 		st.discard(s)
 		return true, nil
@@ -446,17 +448,20 @@ func (s *session) dispatch(ctx context.Context, st *routeState, w work) (done bo
 // the replies, so a request bigger than the socket buffers can't deadlock: a
 // backend busy sending replies stops reading until they're read. Cancelling
 // ctx unblocks both directions, and then the connection must be discarded.
-func (s *session) exchange(ctx context.Context, conn net.Conn, rest []byte, tr *tracker) (replyInfo, error) {
+func (s *session) exchange(ctx context.Context, conn net.Conn, rest []segment, tr *tracker) (replyInfo, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
 	var wrote chan error
 	if len(rest) > 0 {
 		wrote = make(chan error, 1)
 		go func() {
-			_, err := conn.Write(rest)
-			wrote <- err
+			wrote <- writeSegments(conn, rest)
 		}()
 	}
 	info, err := relayResponses(s.client, conn, tr, false)
+	// Nothing the writer still waits on gets answered now: the relay failed,
+	// or the backend went into COPY, which only the continuous relay can see
+	// through. A request held at a gate stops there.
+	tr.abort()
 	if wrote != nil {
 		if err != nil {
 			_ = conn.SetWriteDeadline(time.Now()) // the backend isn't reading any more
@@ -475,6 +480,9 @@ func (s *session) exchange(ctx context.Context, conn net.Conn, rest []byte, tr *
 // been relayed, and reports whether the session is over (because it pinned).
 func (s *session) settle(ctx context.Context, st *routeState, status protocol.TxStatus, breaks bool, rw *rewriter) (done bool) {
 	st.status = status
+	if status == protocol.StatusIdle {
+		st.ctxChanged = false
+	}
 	if breaks {
 		s.log.Debug("pinning session to its backend", "backend", st.heldAddr)
 		s.pin(ctx, st, rw, nil)

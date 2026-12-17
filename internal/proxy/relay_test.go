@@ -204,11 +204,11 @@ func TestRelayResponses_LeavesOtherErrorsAlone(t *testing.T) {
 
 func TestRelayResponses_StaleStatementIsReported(t *testing.T) {
 	for _, code := range []string{"0A000", "26000", "42P01"} {
-		stale := false
-		relayError(t, &sent{typ: protocol.MsgBind, server: "pgpilot_1", client: "s1", stale: func() { stale = true }},
+		stale := ""
+		relayError(t, &sent{typ: protocol.MsgBind, server: "pgpilot_1", client: "s1", stale: func(c string) { stale = c }},
 			&pgproto3.ErrorResponse{Code: code, Message: "cached plan must not change result type"})
-		if want := code != "42P01"; stale != want {
-			t.Errorf("%s: stale = %v, want %v", code, stale, want)
+		if want := code != "42P01"; (stale != "") != want || (want && stale != code) {
+			t.Errorf("%s: stale got %q, want it called = %v with the code", code, stale, want)
 		}
 	}
 }

@@ -23,7 +23,7 @@ import (
 // own, which this stream doesn't wait for.
 func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (done bool, err error) {
 	primary := s.cfg.Primary
-	class, _ := st.classifyBatch(b)
+	class := st.classifyBatch(b).class
 
 	newlyHeld := st.held == nil
 	if newlyHeld {
@@ -61,6 +61,8 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 	copying := make(chan struct{}) // closed when the backend goes into COPY
 	beDone := make(chan struct{})  // closed when the relay after COPY returns
 	go func() {
+		// Nothing is answered once the relay is over: let go of any gate.
+		defer rw.tr.abort()
 		info, err := relayResponses(s.client, conn, rw.tr, false)
 		if info.copyIn {
 			close(copying)
@@ -93,7 +95,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 
 	// The relay is already running, so this write can't deadlock against a
 	// backend that is waiting for its output to be read.
-	if _, err := conn.Write(payload); err != nil {
+	if err := writeSegments(conn, payload); err != nil {
 		return abandon()
 	}
 
@@ -111,7 +113,7 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 			}
 			st.terminated = true
 			rw.msg(protocol.MsgSync, []byte{protocol.MsgSync, 0, 0, 0, 4})
-			if _, err := conn.Write(rw.take()); err != nil {
+			if err := writeSegments(conn, rw.take()); err != nil {
 				return abandon()
 			}
 			break
@@ -164,7 +166,10 @@ func (s *session) streamBatch(ctx context.Context, st *routeState, b *batch) (do
 		}
 		// Classify everything the batch turned out to hold. Anything routing
 		// can't follow now lives on this backend, so the session pins to it.
-		class, breaks := st.classifyBatch(b)
+		info := st.classifyBatch(b)
+		class, breaks := info.class, info.breaks
+		st.dirty = st.dirty || info.opaque
+		st.ctxChanged = st.ctxChanged || info.setsCtx
 		if b.unroutable != "" {
 			s.log.Debug("pinning session to its backend", "reason", b.unroutable, "backend", st.heldAddr)
 			breaks = true

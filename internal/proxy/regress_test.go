@@ -39,7 +39,7 @@ func TestExchange_DoesNotDeadlockOnABigRequest(t *testing.T) {
 	s := &session{client: clientEnd}
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.exchange(context.Background(), proxyEnd, request, trackerFor(protocol.MsgSync))
+		_, err := s.exchange(context.Background(), proxyEnd, []segment{{data: request}}, trackerFor(protocol.MsgSync))
 		done <- err
 	}()
 	select {
@@ -61,7 +61,7 @@ func TestExchange_CancelUnblocksAStuckWrite(t *testing.T) {
 	s := &session{client: clientEnd}
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.exchange(ctx, proxyEnd, []byte("never read"), trackerFor(protocol.MsgSync))
+		_, err := s.exchange(ctx, proxyEnd, []segment{{data: []byte("never read")}}, trackerFor(protocol.MsgSync))
 		done <- err
 	}()
 	time.Sleep(20 * time.Millisecond)
