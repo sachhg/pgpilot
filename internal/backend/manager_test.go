@@ -30,14 +30,14 @@ func newIdlePool(t *testing.T) *pool.Pool {
 }
 
 func TestStatsByAddr_Empty(t *testing.T) {
-	m := NewManager("p", nil, PoolConfig{MaxSize: 1})
+	m := NewManager("p", nil, NewDialer(DialerConfig{}), PoolConfig{MaxSize: 1})
 	if got := m.StatsByAddr(); len(got) != 0 {
 		t.Errorf("empty manager StatsByAddr = %v, want none", got)
 	}
 }
 
 func TestStatsByAddr_AggregatesPerAddress(t *testing.T) {
-	m := NewManager("primary:5432", nil, PoolConfig{MaxSize: 1})
+	m := NewManager("primary:5432", nil, NewDialer(DialerConfig{}), PoolConfig{MaxSize: 1})
 	// Two (user, database) pools share address A; one pool is on address B.
 	// Aggregation must collapse the two A pools into a single series so the
 	// metrics collector never emits a duplicate series for one address.

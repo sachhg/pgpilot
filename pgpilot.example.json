@@ -36,5 +36,16 @@
     "key_file": "",
     "client_ca_file": "",
     "min_version": "1.2"
+  },
+  "backend_tls": {
+    "mode": "prefer",
+    "root_cert_file": "",
+    "cert_file": "",
+    "key_file": "",
+    "min_version": "1.2",
+    "server_name": ""
+  },
+  "backend_auth": {
+    "allow_trust": false
   }
 }

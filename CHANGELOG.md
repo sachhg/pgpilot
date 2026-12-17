@@ -56,8 +56,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `authentication_timeout` (default 60s, like Postgres) bounds the TLS
   handshake, the StartupMessage and SCRAM. A client that stalls is dropped.
   `SIGHUP` applies a new value to the next connection.
+- TLS from pgpilot to the backends (Phase 18). A new `backend_tls` section
+  covers the primary and every replica: `mode` works like libpq's `sslmode`
+  (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), plus
+  `root_cert_file`, an optional client cert (`cert_file`, `key_file`),
+  `min_version` and `server_name` to override SNI and the name `verify-full`
+  checks. `prefer` and `require` encrypt but don't check the cert, so they
+  don't stop a man in the middle; `verify-full` does. That makes RDS (which
+  forces TLS from PostgreSQL 15) and other managed Postgres reachable. The
+  answer to SSLRequest is read straight off the socket, and extra bytes after
+  `S` drop the connection (CVE-2021-23222). Files are checked at startup, and
+  `SIGHUP` swaps the settings, mode included. When they changed, connections
+  dialed under the old ones are replaced as they come free and the health
+  poller redials. `verify-ca` requires `root_cert_file`. Pooled connections,
+  health and lag polls and failover redials all go through one dialer, and a
+  test fails if anything dials Postgres around it. A backend that only offers
+  `SCRAM-SHA-256-PLUS` gets a clear error. New metrics
+  `pgpilot_backend_connections_total{backend,tls}` and
+  `pgpilot_backend_tls_failures_total{backend}`. Rationale in
+  `docs/adr/0016-backend-tls.md`.
+
+- `backend_auth.allow_trust` (off by default) lets pgpilot into a backend
+  that uses trust auth. Without it, a backend that asks for no password is
+  refused when pgpilot has one for the user. Turning it off on reload retires
+  connections that got in on trust.
 
 ### Changed
+
+- pgpilot now sends SSLRequest to every backend by default (`backend_tls`
+  `prefer`), so backends that offer TLS get it without a config change.
+  Backends with `ssl=off` answer `N` and keep working in cleartext. Set
+  `backend_tls.mode` to `disable` for the old behavior.
+- The dev cluster serves TLS: the primary makes a throwaway test CA and server
+  cert on first start, and a `pgpilot_tls` role can only connect over TLS. The
+  integration suite dials the cluster with `verify-full`. Recreate an existing
+  cluster with `make down && make up`.
+- `k8s/deployment.yaml` mounts an optional `pgpilot-backend-ca` ConfigMap at
+  `/etc/pgpilot-backend-ca` for the database's CA bundle.
+- Backends that let pgpilot in with `trust` auth (no password exchange) are
+  now refused unless `backend_auth.allow_trust` is `true`. If your
+  `pg_hba.conf` uses trust for the users pgpilot connects as, set it when you
+  upgrade or pgpilot can't reach the backend.
 
 - The Dockerfile takes `VERSION`, `COMMIT`, and `GO_VERSION` build args, builds
   with Go 1.27 (was 1.22), and sets OCI labels so the GHCR package links back
@@ -68,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/etc/pgpilot-tls` for the client TLS cert.
 
 ### Fixed
+
+- pgpilot only accepts AuthenticationOk from a backend once SCRAM has finished
+  and the server's signature checks out. Before, a backend (or anything in
+  the path) could skip the end of the exchange and pgpilot carried on.
+- A pool connection that's discarded while others wait now wakes a waiter to
+  open a new one, instead of leaving it to time out.
 
 - A client that connected and then went quiet before authenticating no longer
   holds up shutdown.

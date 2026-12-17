@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -180,5 +181,51 @@ func TestParseLSN(t *testing.T) {
 		} else if err == nil {
 			t.Errorf("ParseLSN(%q) = %#x, nil; want error", c.in, got)
 		}
+	}
+}
+
+// staleConn is a fakeConn that can be marked as dialed under old settings.
+type staleConn struct {
+	fakeConn
+	stale *atomic.Bool
+}
+
+func (c *staleConn) Stale() bool { return c.stale.Load() }
+
+// After a reload changes the settings a connection was dialed under, the
+// poller drops its connection and dials again instead of riding the old one.
+func TestRegistry_RedialsAStaleConnection(t *testing.T) {
+	b := &fakeBackend{row: []string{"f", "0/1", "0"}}
+	stale := &atomic.Bool{}
+	var dials atomic.Int32
+	reg := New(Config{
+		Interval: 5 * time.Millisecond,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Dialer: func(context.Context, string) (Conn, error) {
+			dials.Add(1)
+			// Every new connection is dialed under the current settings.
+			stale.Store(false)
+			return &staleConn{fakeConn{b}, stale}, nil
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	reg.Start(ctx, []Backend{{Name: "primary", Addr: "p"}})
+	defer func() { cancel(); reg.Wait() }()
+
+	waitFor(t, func() bool { return statusByName(reg, "primary").Healthy })
+	time.Sleep(30 * time.Millisecond) // several polls on one connection
+	if n := dials.Load(); n != 1 {
+		t.Fatalf("dialed %d times before the reload, want 1", n)
+	}
+	stale.Store(true) // what a backend_tls reload does to an open connection
+	waitFor(t, func() bool { return dials.Load() == 2 })
+	b.mu.Lock()
+	closes := b.closes
+	b.mu.Unlock()
+	if closes != 1 {
+		t.Fatalf("closed %d connections, want the stale one closed", closes)
+	}
+	if !statusByName(reg, "primary").Healthy {
+		t.Fatal("a redial marked the backend unhealthy")
 	}
 }

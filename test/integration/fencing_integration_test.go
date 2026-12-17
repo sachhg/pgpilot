@@ -32,7 +32,8 @@ func startRoutingProxy(t *testing.T, mode string, policy router.Policy, m *metri
 		Users:    []config.User{{Name: pgUser, Password: pgPass}},
 		Fencing:  config.Fencing{Mode: mode, BoundedMs: 100},
 	}
-	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass},
+	dialer := backendDialer(t)
+	mgr := backend.NewManager(cfg.Primary, map[string]string{pgUser: pgPass}, dialer,
 		backend.PoolConfig{MaxSize: 5, AcquireTimeout: 5 * time.Second, IdleTimeout: time.Minute})
 	t.Cleanup(mgr.Close)
 
@@ -41,7 +42,7 @@ func startRoutingProxy(t *testing.T, mode string, policy router.Policy, m *metri
 		Interval: 150 * time.Millisecond,
 		Logger:   log,
 		Dialer: func(dctx context.Context, addr string) (registry.Conn, error) {
-			c, err := backend.Dial(dctx, addr, pgUser, pgPass, pgUser)
+			c, err := dialer.Dial(dctx, addr, pgUser, pgPass, pgUser)
 			if err != nil {
 				return nil, err
 			}

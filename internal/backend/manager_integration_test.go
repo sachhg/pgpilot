@@ -14,6 +14,7 @@ import (
 func testManager(maxSize int) *Manager {
 	return NewManager(primaryAddr,
 		map[string]string{"pgpilot": "pgpilot"},
+		clusterDialer(),
 		PoolConfig{MaxSize: maxSize, AcquireTimeout: 3 * time.Second, IdleTimeout: time.Minute},
 	)
 }

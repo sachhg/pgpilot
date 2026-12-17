@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"time"
 
@@ -28,6 +29,11 @@ type Config struct {
 	Routing       Routing       `json:"routing"`
 	Observability Observability `json:"observability"`
 	TLS           TLS           `json:"tls"`
+	// BackendTLS configures TLS from pgpilot to the primary and every
+	// replica.
+	BackendTLS BackendTLS `json:"backend_tls"`
+	// BackendAuth configures how pgpilot authenticates to its backends.
+	BackendAuth BackendAuth `json:"backend_auth"`
 	// AuthenticationTimeout bounds how long a client has to get through
 	// startup: the TLS handshake, the StartupMessage and SCRAM. Like
 	// Postgres's authentication_timeout it defaults to 60s.
@@ -80,6 +86,78 @@ func (t TLS) Settings() tlsconf.ServerSettings {
 		ClientCAFile: t.ClientCAFile,
 		MinVersion:   t.MinVersion,
 	}
+}
+
+// BackendAuth configures how pgpilot authenticates to its backends.
+type BackendAuth struct {
+	// AllowTrust lets a backend accept pgpilot without asking for a password
+	// (trust in pg_hba.conf). Off by default: a backend has to prove it knows
+	// the password with SCRAM, because otherwise anything in the path could
+	// answer AuthenticationOk and pose as the database.
+	AllowTrust bool `json:"allow_trust"`
+}
+
+// BackendTLS configures TLS from pgpilot to its backends. One section covers
+// the primary and every replica.
+type BackendTLS struct {
+	// Mode works like libpq's sslmode: "disable", "prefer" (the default),
+	// "require", "verify-ca" or "verify-full". Only the verify modes stop a
+	// man in the middle.
+	Mode string `json:"mode"`
+	// RootCertFile is a PEM bundle of the CAs backend certs must chain to.
+	// verify-ca requires it; verify-full uses the system pool when it's empty.
+	RootCertFile string `json:"root_cert_file"`
+	// CertFile and KeyFile are a client cert and key pgpilot presents to the
+	// backend, for pg_hba cert auth or clientcert=verify-*. Optional.
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
+	// MinVersion is "1.2" (default) or "1.3".
+	MinVersion string `json:"min_version"`
+	// ServerName overrides the SNI name and the name verify-full checks the
+	// cert against. Empty means the host part of each backend address. Handy
+	// when the backends are dialed by IP.
+	ServerName string `json:"server_name"`
+
+	// client is built from the files while validating, so a reload puts in
+	// service exactly what it checked.
+	client *tlsconf.ClientConfig
+}
+
+// ClientConfig returns the backend TLS settings built when the config was
+// loaded, or nil if the Config didn't come from Load.
+func (b BackendTLS) ClientConfig() *tlsconf.ClientConfig { return b.client }
+
+// Settings returns the settings in the form tlsconf loads.
+func (b BackendTLS) Settings() tlsconf.ClientSettings {
+	return tlsconf.ClientSettings{
+		Mode:         b.Mode,
+		RootCertFile: b.RootCertFile,
+		CertFile:     b.CertFile,
+		KeyFile:      b.KeyFile,
+		MinVersion:   b.MinVersion,
+		ServerName:   b.ServerName,
+	}
+}
+
+// validate loads the backend TLS files and checks the mode can work, the
+// same way TLS.validate does for the client side.
+func (b *BackendTLS) validate(backends []string) error {
+	client, err := tlsconf.BuildClientConfig(b.Settings())
+	if err != nil {
+		return fmt.Errorf("config: backend_tls: %w", err)
+	}
+	if b.Mode == tlsconf.ModeVerifyFull && b.ServerName == "" {
+		// verify-full checks the cert against the host in each address, so
+		// every address needs one.
+		for _, addr := range backends {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || host == "" {
+				return fmt.Errorf("config: backend_tls.mode %q needs a host name to check the cert against, and backend address %q has none; fix the address or set backend_tls.server_name", b.Mode, addr)
+			}
+		}
+	}
+	b.client = client
+	return nil
 }
 
 // Observability configures the metrics and profiling HTTP endpoint.
@@ -252,6 +330,12 @@ func (c *Config) applyDefaults() {
 	if c.TLS.MinVersion == "" {
 		c.TLS.MinVersion = tlsconf.Version12
 	}
+	if c.BackendTLS.Mode == "" {
+		c.BackendTLS.Mode = tlsconf.ModePrefer
+	}
+	if c.BackendTLS.MinVersion == "" {
+		c.BackendTLS.MinVersion = tlsconf.Version12
+	}
 	if c.AuthenticationTimeout == 0 {
 		c.AuthenticationTimeout = Duration(60 * time.Second)
 	}
@@ -298,7 +382,10 @@ func (c *Config) validate() error {
 	if c.AuthenticationTimeout < 0 {
 		return fmt.Errorf("config: authentication_timeout must be positive")
 	}
-	return c.TLS.validate()
+	if err := c.TLS.validate(); err != nil {
+		return err
+	}
+	return c.BackendTLS.validate(append([]string{c.Primary}, c.Replicas...))
 }
 
 // validate checks the mode and, when TLS is on, builds the server config from

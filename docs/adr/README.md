@@ -20,6 +20,7 @@ explain *why* it ended up that way.
 | [0012](0012-fault-tolerance.md) | Fault tolerance: read failover and fault injection | 10 |
 | [0013](0013-extended-protocol-routing.md) | Route unnamed extended-protocol batches | 14 |
 | [0015](0015-client-tls.md) | TLS between clients and pgpilot | 17 |
+| [0016](0016-backend-tls.md) | TLS from pgpilot to the backends | 18 |
 
 ## Format
 

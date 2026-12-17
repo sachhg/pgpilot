@@ -68,6 +68,38 @@ distroless, so there's no `kill` inside it: send the signal from an ephemeral
 debug container that targets the `pgpilot` container and runs as the same
 user (65532), or roll the Deployment if dropping sessions is fine.
 
+## TLS to the database
+
+By default (`backend_tls.mode` `prefer`) pgpilot uses TLS with any database
+that offers it, but doesn't check the cert, so it doesn't stop a man in the
+middle. To check it, put the database's CA bundle in a ConfigMap:
+
+```sh
+kubectl -n pgpilot create configmap pgpilot-backend-ca --from-file=ca.pem=backend-ca.pem
+```
+
+[`deployment.yaml`](deployment.yaml) mounts `pgpilot-backend-ca` at
+`/etc/pgpilot-backend-ca` (optional, like the client TLS Secret). Then set
+`backend_tls` in the config:
+
+```json
+"backend_tls": {
+  "mode": "verify-full",
+  "root_cert_file": "/etc/pgpilot-backend-ca/ca.pem"
+}
+```
+
+`verify-full` checks the cert names the host in each backend address, so use
+the names the database's cert was issued for (for RDS, the instance
+endpoint). For RDS, the bundle is
+`https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`. If the
+database wants a client cert too, mount a TLS Secret the same way and set
+`backend_tls.cert_file` and `key_file`.
+
+`SIGHUP` reloads the bundle (and the client cert) for new backend
+connections, the same way as the client cert above. Pooled connections
+dialed under the old settings are replaced as they come free.
+
 ## Apply
 
 ```sh
@@ -81,8 +113,9 @@ Clients then connect to `pgpilot.pgpilot.svc.cluster.local:5432`.
 
 ## What the manifests set
 
-- **Deployment**: two replicas; the config Secret and the optional
-  `pgpilot-tls` Secret mounted read-only; a
+- **Deployment**: two replicas; the config Secret, the optional
+  `pgpilot-tls` Secret and the optional `pgpilot-backend-ca` ConfigMap
+  mounted read-only; a
   liveness probe on the TCP listener and a readiness probe on `/metrics`;
   a locked-down security context (non-root, read-only root filesystem, all
   capabilities dropped, `RuntimeDefault` seccomp); and CPU/memory
@@ -103,5 +136,6 @@ add a `ServiceMonitor` that selects `app.kubernetes.io/name: pgpilot` on the
 - Reloading the replica set: `SIGHUP` makes pgpilot re-read its config. Update
   the Secret and send the signal (from a debug container, as in the TLS
   section), or roll the Deployment.
-- pgpilot talks to the backends in cleartext for now, so keep that traffic on a
-  network you trust.
+- With `backend_tls` on `prefer` or `require`, the backend traffic is
+  encrypted but the database's cert isn't checked. Use `verify-full` (see
+  above) unless that traffic stays on a network you trust.

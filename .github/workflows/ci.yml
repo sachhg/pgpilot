@@ -53,7 +53,7 @@ jobs:
       # Compile first so a build error shows up before we spend time on the
       # cluster, and so test timings below are just the tests.
       - name: Build integration tests
-        run: go test -tags=integration -count=1 -run '^$' ./test/...
+        run: go test -tags=integration -count=1 -run '^$' ./internal/... ./test/...
       # `make up` uses `docker compose up --wait`, which blocks until every
       # service's healthcheck passes. The replica healthchecks only pass once
       # the standby is streaming from the primary.

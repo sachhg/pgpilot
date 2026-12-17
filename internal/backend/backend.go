@@ -1,6 +1,7 @@
 // Package backend opens and authenticates pgpilot's own connections to a
-// PostgreSQL backend using SCRAM-SHA-256, leaving them ready to relay client
-// traffic. The connections are what the pool manages.
+// PostgreSQL backend, over TLS when backend_tls asks for it and with
+// SCRAM-SHA-256, leaving them ready to relay client traffic. The connections
+// are what the pool manages. Every one of them is opened by a Dialer.
 package backend
 
 import (
@@ -8,17 +9,22 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/sachhg/pgpilot/internal/scram"
+	"github.com/sachhg/pgpilot/internal/tlsconf"
 )
 
 // protocolVersion3 is the PostgreSQL 3.0 protocol version.
 const protocolVersion3 = 196608
 
-const scramMechanism = "SCRAM-SHA-256"
+const (
+	scramMechanism     = "SCRAM-SHA-256"
+	scramPlusMechanism = "SCRAM-SHA-256-PLUS"
+)
 
 // Conn is an authenticated backend connection, quiescent at ReadyForQuery. It
 // implements pool.Conn.
@@ -27,41 +33,41 @@ type Conn struct {
 	params map[string]string
 	pid    uint32
 	key    uint32
+
+	// tlsSrc and tlsGen say which backend_tls settings this connection was
+	// dialed under, so Stale can tell when a reload changed them.
+	tlsSrc *tlsconf.Client
+	tlsGen uint64
+
+	// trusted is set when the server let this connection in without a
+	// password exchange although pgpilot had a password, which only
+	// backend_auth.allow_trust permits. allowTrust is the dialer's current
+	// setting, so Stale can retire the connection once it's turned off.
+	trusted    bool
+	allowTrust *atomic.Bool
 }
 
 // Close closes the underlying connection.
 func (c *Conn) Close() error { return c.raw.Close() }
 
-// NetConn returns the underlying connection for byte-level relaying. The backend
-// is quiescent at ReadyForQuery when Dial returns, so no protocol bytes are
-// buffered ahead.
+// NetConn returns the connection for byte-level relaying: the TLS connection
+// when the backend runs TLS, so reads and writes carry plain protocol bytes
+// either way. The backend is quiescent at ReadyForQuery when Dial returns, so
+// no protocol bytes are buffered ahead.
 func (c *Conn) NetConn() net.Conn { return c.raw }
 
 // Params returns the ParameterStatus values the backend reported during startup.
 func (c *Conn) Params() map[string]string { return c.params }
 
-// Dial opens a TCP connection to addr and authenticates as user/password for the
-// given database with SCRAM-SHA-256, returning once the backend reaches
-// ReadyForQuery.
-func Dial(ctx context.Context, addr, user, password, database string) (*Conn, error) {
-	var d net.Dialer
-	raw, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, fmt.Errorf("backend: dial %s: %w", addr, err)
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = raw.SetDeadline(deadline)
-	}
-	c := &Conn{raw: raw, params: make(map[string]string)}
-	if err := c.authenticate(user, password, database); err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	_ = raw.SetDeadline(time.Time{}) // clear the handshake deadline before relaying
-	return c, nil
-}
-
-func (c *Conn) authenticate(user, password, database string) error {
+// authenticate sends the startup packet and runs authentication through to
+// ReadyForQuery. It only accepts AuthenticationOk once the server has proved
+// it knows the password: when SCRAM started, the server signature in
+// SASLFinal has to check out first. Without that, under backend_tls prefer or
+// require, anything in the path could answer AuthenticationOk and stand in
+// for the database. A server that skips authentication altogether (trust in
+// pg_hba.conf) is refused too, when there's a password to check it with,
+// unless allowTrust is set.
+func (c *Conn) authenticate(user, password, database string, allowTrust bool) error {
 	fe := pgproto3.NewFrontend(c.raw, c.raw)
 	fe.Send(&pgproto3.StartupMessage{
 		ProtocolVersion: protocolVersion3,
@@ -71,6 +77,14 @@ func (c *Conn) authenticate(user, password, database string) error {
 		return fmt.Errorf("backend: send startup: %w", err)
 	}
 
+	const (
+		authNone      = iota // no authentication request yet
+		authSent             // SASLInitialResponse sent
+		authContinued        // SASLResponse sent
+		authVerified         // server signature checked
+		authOk               // AuthenticationOk accepted
+	)
+	state := authNone
 	var sc *scram.Client
 	for {
 		msg, err := fe.Receive()
@@ -79,7 +93,13 @@ func (c *Conn) authenticate(user, password, database string) error {
 		}
 		switch m := msg.(type) {
 		case *pgproto3.AuthenticationSASL:
+			if state != authNone {
+				return fmt.Errorf("backend: unexpected second SASL request")
+			}
 			if !slices.Contains(m.AuthMechanisms, scramMechanism) {
+				if slices.Contains(m.AuthMechanisms, scramPlusMechanism) {
+					return fmt.Errorf("backend: server only offers %s, which needs channel binding, and pgpilot doesn't do channel binding to backends yet; allow %s for this role", scramPlusMechanism, scramMechanism)
+				}
 				return fmt.Errorf("backend: server offered unsupported SASL mechanisms %v", m.AuthMechanisms)
 			}
 			sc, err = scram.NewClient(password)
@@ -90,8 +110,9 @@ func (c *Conn) authenticate(user, password, database string) error {
 			if err := fe.Flush(); err != nil {
 				return err
 			}
+			state = authSent
 		case *pgproto3.AuthenticationSASLContinue:
-			if sc == nil {
+			if state != authSent {
 				return fmt.Errorf("backend: unexpected SASL continue")
 			}
 			final, err := sc.HandleServerFirst(string(m.Data))
@@ -102,20 +123,36 @@ func (c *Conn) authenticate(user, password, database string) error {
 			if err := fe.Flush(); err != nil {
 				return err
 			}
+			state = authContinued
 		case *pgproto3.AuthenticationSASLFinal:
-			if sc == nil {
+			if state != authContinued {
 				return fmt.Errorf("backend: unexpected SASL final")
 			}
 			if err := sc.HandleServerFinal(string(m.Data)); err != nil {
 				return err
 			}
+			state = authVerified
 		case *pgproto3.AuthenticationOk:
-			// Authentication done; keep reading to ReadyForQuery.
+			switch {
+			case state == authVerified:
+			case state == authNone && password == "":
+				// No password to check the server with.
+			case state == authNone && allowTrust:
+				c.trusted = true
+			case state == authNone:
+				return fmt.Errorf("backend: server let %q in without asking for a password (trust auth?); refusing, since anything in the path could do the same. Set backend_auth.allow_trust if the server really uses trust", user)
+			default:
+				return fmt.Errorf("backend: server sent AuthenticationOk before finishing SCRAM, so it never proved it knows the password; refusing the connection")
+			}
+			state = authOk
 		case *pgproto3.ParameterStatus:
 			c.params[m.Name] = m.Value
 		case *pgproto3.BackendKeyData:
 			c.pid, c.key = m.ProcessID, m.SecretKey
 		case *pgproto3.ReadyForQuery:
+			if state != authOk {
+				return fmt.Errorf("backend: ReadyForQuery before AuthenticationOk")
+			}
 			return nil
 		case *pgproto3.ErrorResponse:
 			return fmt.Errorf("backend: server rejected connection: %s %s", m.Code, m.Message)

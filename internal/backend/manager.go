@@ -2,12 +2,17 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/sachhg/pgpilot/internal/pool"
 )
+
+// errStale turns away a pooled connection dialed under old backend_tls
+// settings, so the pool opens a new one instead.
+var errStale = errors.New("backend: dialed under old backend_tls settings")
 
 // PoolConfig sizes each per-(user, database, address) pool.
 type PoolConfig struct {
@@ -22,6 +27,7 @@ type PoolConfig struct {
 type Manager struct {
 	primary string
 	users   map[string]string // user name -> password
+	dialer  *Dialer
 	poolCfg PoolConfig
 
 	mu    sync.Mutex
@@ -36,10 +42,15 @@ type poolKey struct {
 
 // NewManager creates a Manager whose primary-only methods route to primary and
 // which authenticates with the given user passwords (keyed by user name).
-func NewManager(primary string, users map[string]string, cfg PoolConfig) *Manager {
+// Every connection it opens goes through dialer, which must not be nil.
+func NewManager(primary string, users map[string]string, dialer *Dialer, cfg PoolConfig) *Manager {
+	if dialer == nil {
+		panic("backend: NewManager needs a Dialer")
+	}
 	return &Manager{
 		primary: primary,
 		users:   users,
+		dialer:  dialer,
 		poolCfg: cfg,
 		pools:   make(map[poolKey]*pool.Pool),
 	}
@@ -75,8 +86,14 @@ func (m *Manager) AcquireAt(ctx context.Context, user, database, addr string) (*
 }
 
 // ReleaseAt returns a connection to the pool for a specific backend address.
+// A connection dialed under backend_tls settings a reload has since replaced
+// is closed instead, so the pool refills under the new ones.
 func (m *Manager) ReleaseAt(user, database, addr string, c *Conn) {
 	if p := m.lookup(user, database, addr); p != nil {
+		if c.Stale() {
+			p.Discard(c)
+			return
+		}
 		p.Release(c)
 		return
 	}
@@ -166,10 +183,14 @@ func (m *Manager) poolFor(user, database, addr string) (*pool.Pool, error) {
 		AcquireTimeout: m.poolCfg.AcquireTimeout,
 		IdleTimeout:    m.poolCfg.IdleTimeout,
 		New: func(ctx context.Context) (pool.Conn, error) {
-			return Dial(ctx, addr, user, password, database)
+			return m.dialer.Dial(ctx, addr, user, password, database)
 		},
 		Ping: func(ctx context.Context, c pool.Conn) error {
-			return c.(*Conn).Ping(ctx)
+			conn := c.(*Conn)
+			if conn.Stale() {
+				return errStale
+			}
+			return conn.Ping(ctx)
 		},
 	})
 	if err != nil {

@@ -7,6 +7,10 @@
 #   replica2 -> 55434
 # The backends are internal to the proxy; these are exposed only for psql and
 # the smoke test's convenience.
+#
+# Every node serves TLS with a cert from a throwaway test CA the primary makes
+# on first start (docker/certs/gen-certs.sh), kept in the `certs` volume. The
+# integration tests read the CA from /certs/ca.crt in the primary container.
 name: pgpilot-dev
 
 services:
@@ -18,8 +22,16 @@ services:
       POSTGRES_USER: pgpilot
       POSTGRES_PASSWORD: pgpilot
       POSTGRES_DB: pgpilot
+    # Makes the test certs, then runs the stock entrypoint.
+    entrypoint: ["/usr/local/bin/primary-entrypoint.sh"]
     command:
       - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/certs/server.crt
+      - -c
+      - ssl_key_file=/certs/server.key
       - -c
       - wal_level=replica
       - -c
@@ -32,7 +44,10 @@ services:
       - listen_addresses=*
     volumes:
       - primary-data:/var/lib/postgresql/data
+      - certs:/certs
       - ./docker/primary/initdb:/docker-entrypoint-initdb.d:ro
+      - ./docker/primary/entrypoint.sh:/usr/local/bin/primary-entrypoint.sh:ro
+      - ./docker/certs/gen-certs.sh:/usr/local/bin/gen-certs.sh:ro
     ports:
       - "55432:5432"
     # The integration tests run psql inside this container and point it at a
@@ -64,11 +79,18 @@ services:
     command:
       - postgres
       - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/certs/server.crt
+      - -c
+      - ssl_key_file=/certs/server.key
+      - -c
       - hot_standby=on
       - -c
       - listen_addresses=*
     volumes:
       - replica1-data:/var/lib/postgresql/data
+      - certs:/certs:ro
       - ./docker/replica/entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
     ports:
       - "55433:5432"
@@ -99,11 +121,18 @@ services:
     command:
       - postgres
       - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/certs/server.crt
+      - -c
+      - ssl_key_file=/certs/server.key
+      - -c
       - hot_standby=on
       - -c
       - listen_addresses=*
     volumes:
       - replica2-data:/var/lib/postgresql/data
+      - certs:/certs:ro
       - ./docker/replica/entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
     ports:
       - "55434:5432"
@@ -119,6 +148,7 @@ services:
     networks: [pgnet]
 
 volumes:
+  certs:
   primary-data:
   replica1-data:
   replica2-data:

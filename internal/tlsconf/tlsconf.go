@@ -1,8 +1,8 @@
 // Package tlsconf loads pgpilot's TLS material from disk and builds the
-// tls.Config the proxy serves clients with. The server config can be reloaded
-// in place, so a rotated certificate takes effect on SIGHUP without a restart.
-// The loaders here (key pairs, CA bundles, version names) are meant to be
-// shared with the backend side once pgpilot talks TLS to Postgres too.
+// tls.Config values for both sides of the proxy: the server config clients
+// connect to, and the client config pgpilot uses to reach its backends. Both
+// can be swapped in place, so a rotated certificate or CA takes effect on
+// SIGHUP without a restart.
 package tlsconf
 
 import (

@@ -52,6 +52,12 @@ type Conn interface {
 	Close() error
 }
 
+// staler is a Conn that can tell when it was dialed under settings that
+// have since changed. backend.Conn is one.
+type staler interface {
+	Stale() bool
+}
+
 // Dialer opens a connection to a backend address.
 type Dialer func(ctx context.Context, addr string) (Conn, error)
 
@@ -204,6 +210,14 @@ func (r *Registry) pollLoop(ctx context.Context, st *backendState) {
 // pollOnce polls a backend once and returns how long to wait before the next
 // poll: the interval on success, an exponential backoff on failure.
 func (r *Registry) pollOnce(ctx context.Context, st *backendState, conn *Conn) time.Duration {
+	// A connection dialed under settings a reload has replaced (backend TLS,
+	// say) is dropped and dialed again, so polls follow the new settings
+	// instead of riding the old connection until it fails.
+	if s, ok := (*conn).(staler); ok && s.Stale() {
+		_ = (*conn).Close()
+		*conn = nil
+		r.log.Debug("redialing backend under new settings", "backend", st.name)
+	}
 	if *conn == nil {
 		c, err := r.cfg.Dialer(ctx, st.addr)
 		if err != nil {
