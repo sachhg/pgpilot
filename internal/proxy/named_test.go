@@ -881,6 +881,10 @@ func TestNamed_ReplayRefusesAChangedResultType(t *testing.T) {
 	if !isStalePlan(r) {
 		t.Fatalf("after the type change: err=%v rows=%q, want 0A000", r.err, r.rows)
 	}
+	if r.err.Routine != "RevalidateCachedQuery" {
+		// pgjdbc re-prepares and retries quietly only when it sees this.
+		t.Errorf("routine %q, want Postgres's RevalidateCachedQuery", r.err.Routine)
+	}
 	if runs(primary, "SELECT * FROM wide1") != before {
 		t.Error("the statement ran anyway")
 	}

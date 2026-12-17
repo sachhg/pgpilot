@@ -118,9 +118,13 @@ func (g *gate) resolve(r gateResult) {
 var (
 	gatePass   = encode(nil, &pgproto3.Close{ObjectType: 'S', Name: noneName})
 	gateRefuse = encode(nil, &pgproto3.Parse{Name: noneName, Query: "pgpilot refuses a statement whose result type changed"})
+	// File and Routine are where Postgres raises it. pgjdbc goes by the
+	// routine to tell this 0A000 apart: it re-prepares and retries the
+	// query, so the application never sees it.
 	staleError = &pgproto3.ErrorResponse{
 		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "0A000",
 		Message: "cached plan must not change result type",
+		File:    "plancache.c", Routine: "RevalidateCachedQuery",
 	}
 )
 

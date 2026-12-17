@@ -178,8 +178,11 @@ func TestReview2CachedRowDescThroughProxy(t *testing.T) {
 	port := startProxy(t, config.ModeTransaction, 1)
 	r := cachedDescScenario(t, connectPgx(t, port, cacheMode).PgConn(), compose, true)
 	if r.err != nil {
-		if r.err.Code != "0A000" {
-			t.Errorf("through pgpilot: %s %s, want 0A000", r.err.Code, r.err.Message)
+		// pgjdbc goes by the routine: with it, it re-prepares and retries
+		// the query, and the application never sees the error, as with
+		// Postgres directly.
+		if r.err.Code != "0A000" || r.err.Routine != "RevalidateCachedQuery" {
+			t.Errorf("through pgpilot: %s %s (routine %q), want 0A000 from RevalidateCachedQuery", r.err.Code, r.err.Message, r.err.Routine)
 		}
 		return
 	}
