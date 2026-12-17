@@ -53,6 +53,8 @@ type Metrics struct {
 	sessionsActive prometheus.Gauge
 	tlsSessions    *prometheus.CounterVec
 	tlsFailures    prometheus.Counter
+	backendConns   *prometheus.CounterVec
+	backendTLSFail *prometheus.CounterVec
 	routing        *prometheus.CounterVec
 	fenceFallbacks prometheus.Counter
 	readFailovers  prometheus.Counter
@@ -84,6 +86,14 @@ func New() *Metrics {
 			Namespace: namespace, Name: "client_tls_handshake_failures_total",
 			Help: "Client TLS handshakes that failed (bad or missing client certificate, version too old, not TLS at all).",
 		}),
+		backendConns: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "backend_connections_total",
+			Help: "Connections opened to each backend, by negotiated TLS version (\"none\" for cleartext). Counts pooled connections and health polls alike.",
+		}, []string{"backend", "tls"}),
+		backendTLSFail: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "backend_tls_failures_total",
+			Help: "Backend connections that failed TLS negotiation: TLS refused when backend_tls requires it, a bad SSLRequest answer, or a failed handshake or certificate check.",
+		}, []string{"backend"}),
 		routing: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "routing_decisions_total",
 			Help: "Routing decisions by target backend and reason.",
@@ -105,7 +115,7 @@ func New() *Metrics {
 	}
 	m.reg.MustRegister(
 		m.sessionsOpened, m.sessionsClosed, m.sessionsActive,
-		m.tlsSessions, m.tlsFailures, m.routing, m.fenceFallbacks, m.readFailovers, m.queryLatency,
+		m.tlsSessions, m.tlsFailures, m.backendConns, m.backendTLSFail, m.routing, m.fenceFallbacks, m.readFailovers, m.queryLatency,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -142,6 +152,18 @@ func (m *Metrics) TLSSession(version string) {
 // TLSHandshakeFailed records a client TLS handshake that didn't complete.
 func (m *Metrics) TLSHandshakeFailed() {
 	m.tlsFailures.Inc()
+}
+
+// BackendConnection records a new connection to backend, with the TLS
+// version it negotiated ("TLS 1.3") or "none" for cleartext.
+func (m *Metrics) BackendConnection(backend, tlsVersion string) {
+	m.backendConns.WithLabelValues(backend, tlsVersion).Inc()
+}
+
+// BackendTLSFailed records a connection to backend that failed TLS
+// negotiation.
+func (m *Metrics) BackendTLSFailed(backend string) {
+	m.backendTLSFail.WithLabelValues(backend).Inc()
 }
 
 // RoutingDecision records that a statement went to target for the given reason.

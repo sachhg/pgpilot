@@ -77,3 +77,22 @@ func firstLines(body, prefix string) string {
 	}
 	return strings.Join(out, "\n")
 }
+
+func TestMetrics_BackendTLS(t *testing.T) {
+	m := metrics.New()
+	m.BackendConnection("db1:5432", "TLS 1.3")
+	m.BackendConnection("db1:5432", "TLS 1.3")
+	m.BackendConnection("db2:5432", "none")
+	m.BackendTLSFailed("db2:5432")
+
+	body := scrape(t, m)
+	for _, w := range []string{
+		`pgpilot_backend_connections_total{backend="db1:5432",tls="TLS 1.3"} 2`,
+		`pgpilot_backend_connections_total{backend="db2:5432",tls="none"} 1`,
+		`pgpilot_backend_tls_failures_total{backend="db2:5432"} 1`,
+	} {
+		if !strings.Contains(body, w) {
+			t.Errorf("scrape missing %q", w)
+		}
+	}
+}
