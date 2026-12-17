@@ -90,10 +90,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pooling instead of pinning to the primary. Statements are only shared when
   they were parsed with no transaction open, in a session that isn't pinned;
   anything parsed inside a transaction or a pinned session is private to that
-  session. A statement the server reports gone or stale (26000, 0A000) is
-  dropped and parsed again. `DEALLOCATE` and `DISCARD ALL` work over both
-  protocols, and SQL can't name pgpilot's own `pgpilot_` statements. Errors
-  about a statement use the client's name. Rationale in
+  session, and so is everything in a transaction that ran `SET LOCAL` or
+  `set_config`. A statement the server reports gone or stale (26000, 0A000)
+  is dropped and parsed again, on every connection for 0A000. A replay of a
+  statement the client saw described is checked first: if its result types
+  changed, the client gets the 0A000 Postgres would send, and pgjdbc retries
+  it on its own as it does against Postgres. `DEALLOCATE` and `DISCARD ALL`
+  work over both protocols, and SQL can't name pgpilot's own `pgpilot_`
+  statements. Errors about a statement use the client's name. Rationale in
   `docs/adr/0014-named-prepared-statements.md`.
 - `pool.max_prepared_statements` (default 200) caps the statements pgpilot
   keeps on each backend connection, closing the least recently used. 0 turns
@@ -119,8 +123,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Transaction mode no longer runs `DISCARD ALL` between transactions. It runs
   everything `DISCARD ALL` does, but deallocates only the statements that
   aren't pgpilot's shared ones (including any SQL `PREPARE`, even one hidden
-  in a DO block), so the shared ones can be reused. With
-  `pool.max_prepared_statements` at 0 it still runs `DISCARD ALL`.
+  in a DO block), so the shared ones can be reused. If a DO block planted
+  SQL under one of pgpilot's names, the connection's cache is cleared too.
+  The reset is schema-qualified, and on a server without PL/pgSQL it falls
+  back to `DISCARD ALL`. With `pool.max_prepared_statements` at 0 it still
+  runs `DISCARD ALL`.
+- In routing mode, a connection whose session ran a DO block, a CALL or a
+  function pgpilot doesn't know has its SQL-level prepared statements dropped
+  before it goes back to the pool.
 - A pinned session's relay now rewrites statement names too, so statements a
   session prepared before it pinned keep working.
 - The Dockerfile takes `VERSION`, `COMMIT`, and `GO_VERSION` build args, builds
