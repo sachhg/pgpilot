@@ -4,7 +4,8 @@ Date: 2026-07-21
 
 ## Status
 
-Accepted
+Superseded. [ADR 0004](0004-auth-termination-and-pooling.md) replaced the
+auth pass-through, and [ADR 0015](0015-client-tls.md) replaced the TLS refusal.
 
 ## Context
 
