@@ -108,6 +108,7 @@ type Server struct {
 	serverNonce     string
 	salt            []byte
 	iterations      int
+	plusAdvertised  bool
 	gs2Header       string
 	clientFirstBare string
 	serverFirst     string
@@ -116,8 +117,12 @@ type Server struct {
 }
 
 // NewServer creates a Server that verifies clients against the given password,
-// with a fresh nonce and salt.
-func NewServer(password string) (*Server, error) {
+// with a fresh nonce and salt. plusAdvertised says whether the server offered
+// SCRAM-SHA-256-PLUS alongside SCRAM-SHA-256. It decides whether a client's
+// "y" gs2 flag (I can bind, but you don't offer it) is acceptable or a sign
+// that someone stripped -PLUS from the offer. pgpilot doesn't offer -PLUS
+// yet, so it passes false.
+func NewServer(password string, plusAdvertised bool) (*Server, error) {
 	nonce, err := newNonce()
 	if err != nil {
 		return nil, err
@@ -126,7 +131,10 @@ func NewServer(password string) (*Server, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
 	}
-	return &Server{password: password, serverNonce: nonce, salt: salt, iterations: defaultIterations}, nil
+	return &Server{
+		password: password, serverNonce: nonce, salt: salt, iterations: defaultIterations,
+		plusAdvertised: plusAdvertised,
+	}, nil
 }
 
 // HandleClientFirst parses the client-first message and returns the server-first
@@ -135,23 +143,24 @@ func (s *Server) HandleClientFirst(clientFirst string) (string, error) {
 	if strings.HasPrefix(clientFirst, "p=") {
 		return "", errors.New("scram: channel binding is not supported")
 	}
-	// The gs2 header ends after the second comma; the rest is client-first-bare.
-	c1 := strings.IndexByte(clientFirst, ',')
-	if c1 < 0 {
+	// The gs2 header is the flag, an optional authzid and two commas. Postgres
+	// doesn't support an authzid, so the only headers that make sense are
+	// "n,," (the client doesn't do channel binding) and "y,," (it does, but
+	// thinks the server doesn't). libpq sends "y,," over TLS when the server
+	// only offers SCRAM-SHA-256.
+	switch {
+	case strings.HasPrefix(clientFirst, "n,,"):
+	case strings.HasPrefix(clientFirst, "y,,"):
+		if s.plusAdvertised {
+			return "", errors.New("scram: client says the server doesn't offer channel binding, but it does")
+		}
+	case strings.HasPrefix(clientFirst, "n,") || strings.HasPrefix(clientFirst, "y,"):
+		return "", errors.New("scram: authorization identities are not supported")
+	default:
 		return "", errors.New("scram: malformed client-first message")
 	}
-	c2 := strings.IndexByte(clientFirst[c1+1:], ',')
-	if c2 < 0 {
-		return "", errors.New("scram: malformed client-first message")
-	}
-	// "n" means the client doesn't do channel binding. "y" means it does but
-	// thinks the server doesn't, which is what libpq sends over TLS when the
-	// server only offers SCRAM-SHA-256. That's true here, so both are fine.
-	if flag := clientFirst[:c1]; flag != "n" && flag != "y" {
-		return "", errors.New("scram: malformed client-first message")
-	}
-	s.gs2Header = clientFirst[:c1+1+c2+1]
-	s.clientFirstBare = clientFirst[c1+1+c2+1:]
+	s.gs2Header = clientFirst[:3]
+	s.clientFirstBare = clientFirst[3:]
 
 	nonce, ok := field(s.clientFirstBare, "r=")
 	if !ok {

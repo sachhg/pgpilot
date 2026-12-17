@@ -142,7 +142,7 @@ func (f *fakePG) startup(be *pgproto3.Backend) error {
 	if _, err := be.ReceiveStartupMessage(); err != nil {
 		return err
 	}
-	srv, err := scram.NewServer(fakePassword)
+	srv, err := scram.NewServer(fakePassword, false)
 	if err != nil {
 		return err
 	}

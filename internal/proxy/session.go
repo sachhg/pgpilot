@@ -153,7 +153,7 @@ func (s *session) authenticateClient(be *pgproto3.Backend, password string) erro
 		return fmt.Errorf("send AuthenticationSASL: %w", err)
 	}
 
-	srv, err := scram.NewServer(password)
+	srv, err := scram.NewServer(password, false) // pgpilot only offers SCRAM-SHA-256
 	if err != nil {
 		return err
 	}
