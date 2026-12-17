@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -142,5 +144,101 @@ func waitUntil(t *testing.T, cond func() bool) {
 			t.Fatal("condition not met in time")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// fakeProxy records the authentication_timeout a reload hands it.
+type fakeProxy struct {
+	mu sync.Mutex
+	d  time.Duration
+}
+
+func (f *fakeProxy) SetAuthTimeout(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.d = d
+}
+
+// reloadFixture writes a config with the given tls section (and any extra
+// top-level JSON) and returns its path and the certificate files.
+type reloadFixture struct {
+	dir, path, cert, key, ca string
+}
+
+func newReloadFixture(t *testing.T) *reloadFixture {
+	t.Helper()
+	ca := tlstest.NewCA(t, "ca")
+	dir := t.TempDir()
+	leaf := ca.Server(t, "localhost")
+	return &reloadFixture{
+		dir:  dir,
+		path: filepath.Join(dir, "pgpilot.json"),
+		cert: tlstest.WriteFile(t, dir, "s.crt", leaf.CertPEM),
+		key:  tlstest.WriteFile(t, dir, "s.key", leaf.KeyPEM),
+		ca:   tlstest.WriteFile(t, dir, "ca.crt", ca.PEM),
+	}
+}
+
+func (f *reloadFixture) write(t *testing.T, tlsSection, extra string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"listen": "127.0.0.1:0", "primary": "127.0.0.1:5432",
+		"users": [{"name": "u", "password": "p"}], "tls": %s%s}`, tlsSection, extra)
+	if err := os.WriteFile(f.path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReloader_RejectsAModeChange(t *testing.T) {
+	// Startup refuses client_ca_file with allow. A SIGHUP that adds
+	// client_ca_file to a process running allow resolves to require, which
+	// needs a restart, so nothing may change: putting the client CA in
+	// service while the proxy still runs allow would let cleartext clients
+	// skip it.
+	f := newReloadFixture(t)
+	f.write(t, fmt.Sprintf(`{"cert_file": %q, "key_file": %q}`, f.cert, f.key), "")
+	cfg, err := config.Load(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS.Mode != config.TLSAllow {
+		t.Fatalf("mode = %q, want allow", cfg.TLS.Mode)
+	}
+	srv := tlsconf.NewServerFromConfig(cfg.TLS.ServerConfig())
+	var logs bytes.Buffer
+	backends := &fakeBackends{}
+	px := &fakeProxy{}
+	rl := &reloader{path: f.path, log: slog.New(slog.NewTextHandler(&logs, nil)),
+		backends: backends, tls: srv, tlsMode: cfg.TLS.Mode, proxy: px}
+
+	f.write(t, fmt.Sprintf(`{"cert_file": %q, "key_file": %q, "client_ca_file": %q}`, f.cert, f.key, f.ca),
+		`, "replicas": ["127.0.0.1:5433"], "authentication_timeout": "5s"`)
+	rl.reload()
+
+	cur, _ := srv.Config().GetConfigForClient(&tls.ClientHelloInfo{})
+	if cur.ClientAuth == tls.RequireAndVerifyClientCert {
+		t.Errorf("the reload put mTLS in service while the proxy still runs %q", rl.tlsMode)
+	}
+	if backends.count() != 0 {
+		t.Error("the backends moved on a reload that changed the TLS mode")
+	}
+	if px.d != 0 {
+		t.Errorf("authentication_timeout changed to %v on a rejected reload", px.d)
+	}
+	if !strings.Contains(logs.String(), "restart") || !strings.Contains(logs.String(), "level=ERROR") {
+		t.Errorf("want an error saying a restart is needed, got:\n%s", logs.String())
+	}
+}
+
+func TestReloader_AppliesAuthenticationTimeout(t *testing.T) {
+	f := newReloadFixture(t)
+	f.write(t, `{}`, "")
+	px := &fakeProxy{}
+	rl := &reloader{path: f.path, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		backends: &fakeBackends{}, tlsMode: config.TLSDisable, proxy: px}
+
+	f.write(t, `{}`, `, "authentication_timeout": "5s"`)
+	rl.reload()
+	if px.d != 5*time.Second {
+		t.Fatalf("authentication_timeout after reload = %v, want 5s", px.d)
 	}
 }

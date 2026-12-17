@@ -60,8 +60,9 @@ type Server struct {
 	policy  router.Policy
 	metrics *metrics.Metrics
 	tlsMode string
-	// authTimeout bounds startup, the TLS handshake and authentication.
-	authTimeout time.Duration
+	// authTimeout bounds startup, the TLS handshake and authentication, in
+	// nanoseconds. Each new connection reads it, so a reload can change it.
+	authTimeout atomic.Int64
 
 	sessions atomic.Uint64
 	wg       sync.WaitGroup
@@ -93,10 +94,18 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Users != nil && cfg.Users.AuthenticationTimeout > 0 {
 		authTimeout = cfg.Users.AuthenticationTimeout.Std()
 	}
-	return &Server{
-		cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m,
-		tlsMode: mode, authTimeout: authTimeout,
-	}, nil
+	s := &Server{cfg: cfg, log: logger, policy: resolvePolicy(cfg), metrics: m, tlsMode: mode}
+	s.SetAuthTimeout(authTimeout)
+	return s, nil
+}
+
+// SetAuthTimeout changes authentication_timeout for connections accepted from
+// now on. Zero or less restores the 60s default.
+func (s *Server) SetAuthTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultAuthTimeout
+	}
+	s.authTimeout.Store(int64(d))
 }
 
 // resolveTLSMode works out the TLS mode from the injected TLS config and the
@@ -220,7 +229,7 @@ func (s *Server) handle(ctx context.Context, client net.Conn) {
 		log:         log,
 		tracker:     &protocol.TxTracker{},
 		tlsMode:     s.tlsMode,
-		authTimeout: s.authTimeout,
+		authTimeout: time.Duration(s.authTimeout.Load()),
 	}
 	if s.tlsMode != config.TLSDisable {
 		sess.tlsConfig = s.cfg.TLS

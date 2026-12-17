@@ -122,6 +122,14 @@ func TestAuthTimeout_DropsSlowClients(t *testing.T) {
 	})
 }
 
+func TestAuthTimeout_SetAppliesToNewConnections(t *testing.T) {
+	// A reload changes authentication_timeout through SetAuthTimeout. It
+	// takes effect on the next connection, with no restart.
+	p := startTLSProxy(t, nil, config.TLSDisable, config.ModeSession)
+	p.srv.SetAuthTimeout(300 * time.Millisecond)
+	expectDroppedWithin(t, dialProxy(t, p.addr), 2*time.Second)
+}
+
 func startupMsgFor(user string) []byte {
 	b, _ := (&pgproto3.StartupMessage{ProtocolVersion: protocolVersion3,
 		Parameters: map[string]string{"user": user, "database": user}}).Encode(nil)

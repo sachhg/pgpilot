@@ -107,11 +107,11 @@ func run(args []string) error {
 	})
 	reg.Start(ctx, backendsFrom(cfg))
 
+	// Catch SIGHUP from here on so an early one doesn't kill the process. The
+	// buffered channel holds it until the reloader starts below.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
-	rl := &reloader{path: *configPath, log: logger, backends: reg, tls: clientTLS, tlsMode: cfg.TLS.Mode}
-	go rl.run(ctx, hup)
 
 	policy, err := router.New(cfg.Routing.Policy)
 	if err != nil {
@@ -138,6 +138,8 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	rl := &reloader{path: *configPath, log: logger, backends: reg, tls: clientTLS, tlsMode: cfg.TLS.Mode, proxy: srv}
+	go rl.run(ctx, hup)
 	addr, err := srv.Listen()
 	if err != nil {
 		return err
@@ -269,6 +271,8 @@ type reloader struct {
 	// tls is nil when pgpilot started with TLS off.
 	tls     *tlsconf.Server
 	tlsMode string
+	// proxy takes the new authentication_timeout. Nil skips it.
+	proxy interface{ SetAuthTimeout(time.Duration) }
 }
 
 // run reloads on every signal from hup until ctx is done.
@@ -285,8 +289,12 @@ func (r *reloader) run(ctx context.Context, hup <-chan os.Signal) {
 
 // reload loads the config once. Load reads and checks everything, the TLS
 // files included, before anything changes, and nothing after it can fail, so
-// a reload is all or nothing. TLS goes first so the new cert is in service
-// by the time the replica set moves.
+// a reload is all or nothing. A config whose TLS mode differs from the one
+// running is turned down whole: the mode can't change without a restart, and
+// applying the rest would pair new TLS settings with the old mode (a client
+// CA put in service while the proxy still lets cleartext clients in under
+// allow, say). TLS goes first so the new cert is in service by the time the
+// replica set moves.
 func (r *reloader) reload() {
 	cfg, err := config.Load(r.path)
 	if err != nil {
@@ -294,12 +302,17 @@ func (r *reloader) reload() {
 		return
 	}
 	if cfg.TLS.Mode != r.tlsMode {
-		r.log.Warn("tls.mode changed; restart pgpilot to apply it", "running", r.tlsMode, "config", cfg.TLS.Mode)
+		r.log.Error("config reload rejected: the TLS mode changed, so restart pgpilot to apply it; nothing was reloaded",
+			"running", r.tlsMode, "config", cfg.TLS.Mode)
+		return
 	}
 	if sc := cfg.TLS.ServerConfig(); r.tls != nil && sc != nil {
 		r.tls.Swap(sc)
 		r.log.Info("tls certificate reloaded", "cert_file", cfg.TLS.CertFile)
 	}
+	if r.proxy != nil {
+		r.proxy.SetAuthTimeout(cfg.AuthenticationTimeout.Std())
+	}
 	r.backends.Reconfigure(backendsFrom(cfg))
-	r.log.Info("config reloaded", "replicas", len(cfg.Replicas))
+	r.log.Info("config reloaded", "replicas", len(cfg.Replicas), "authentication_timeout", cfg.AuthenticationTimeout.Std())
 }
